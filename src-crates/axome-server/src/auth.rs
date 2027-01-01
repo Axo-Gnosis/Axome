@@ -1,14 +1,10 @@
 use crate::{context::ServerContext, coordinator};
-use axome_client::{parse_id, MachineId};
-use axome_protocol::machines::PairedDevice;
-use std::{
-    fs,
-    io::{self, Write},
-    os::unix::fs::PermissionsExt,
-    path::Path,
+use axome_client::{
+    peer_auth::{self, AUTHORIZED_KEYS},
+    MachineId,
 };
-
-const AUTHORIZED_KEYS: &str = "authorized_keys";
+use axome_protocol::machines::PairedDevice;
+use std::{io, path::Path};
 /// `extra` is an operator-managed key file (e.g. from the NixOS module) that is
 /// read-only to the server; pairing only edits the config-dir file.
 pub fn is_authorized(
@@ -32,6 +28,20 @@ pub fn is_authorized(
         || crate::membership::authorized(data_dir, &key)
 }
 
+/// True iff `id` is registered as a fleet-shared `axome-share` host on the
+/// coordinator (`coordinator_share_hosts.json`). Strictly separate from
+/// [`is_authorized`]: share hosts never gain normal member/peer authority.
+pub(crate) fn is_share_host(data_dir: &Path, id: MachineId) -> bool {
+    let key = id.to_string();
+    match coordinator::share_hosts(data_dir) {
+        Ok(hosts) => hosts.iter().any(|h| h.id == key),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read coordinator share hosts");
+            false
+        }
+    }
+}
+
 pub(crate) fn disconnect_if_unpaired(context: &ServerContext, key: MachineId) {
     if !is_authorized(
         &context.dirs.config,
@@ -44,41 +54,8 @@ pub(crate) fn disconnect_if_unpaired(context: &ServerContext, key: MachineId) {
 }
 
 pub(crate) fn directly_authorized(config_dir: &Path, id: MachineId, extra: Option<&Path>) -> bool {
-    file_contains_id(&config_dir.join(AUTHORIZED_KEYS), id)
-        || extra.is_some_and(|path| file_contains_id(path, id))
-}
-
-fn read_keys(path: &Path) -> String {
-    match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "failed to read authorized keys file");
-            String::new()
-        }
-    }
-}
-
-fn parse_key(line: &str) -> Option<(MachineId, &str)> {
-    let line = line.trim();
-    if line.starts_with('#') {
-        return None;
-    }
-    let value = line.split_whitespace().next()?;
-    match parse_id(value) {
-        Ok(key) => Some((key, line[value.len()..].trim())),
-        Err(error) => {
-            tracing::warn!(id = value, %error, "skipping invalid authorized key");
-            None
-        }
-    }
-}
-
-pub(crate) fn file_contains_id(path: &Path, id: MachineId) -> bool {
-    read_keys(path)
-        .lines()
-        .filter_map(parse_key)
-        .any(|(key, _)| key == id)
+    peer_auth::file_contains_id(&config_dir.join(AUTHORIZED_KEYS), id)
+        || extra.is_some_and(|path| peer_auth::file_contains_id(path, id))
 }
 
 pub(crate) fn direct_devices(config_dir: &Path, extra: Option<&Path>) -> Vec<PairedDevice> {
@@ -86,7 +63,10 @@ pub(crate) fn direct_devices(config_dir: &Path, extra: Option<&Path>) -> Vec<Pai
     let mut devices = Vec::new();
     for (path, declared) in [(Some(primary.as_path()), false), (extra, true)] {
         let Some(path) = path else { continue };
-        for (key, name) in read_keys(path).lines().filter_map(parse_key) {
+        for (key, name) in peer_auth::read_keys(path)
+            .lines()
+            .filter_map(peer_auth::parse_key_line)
+        {
             devices.push(PairedDevice {
                 id: key.to_string(),
                 name: name.to_owned(),
@@ -125,58 +105,12 @@ pub fn list(
     Ok(unique)
 }
 
-fn editable_keys(config_dir: &Path) -> io::Result<String> {
-    let path = config_dir.join(AUTHORIZED_KEYS);
-    // Atomic replacement must not silently detach an operator-managed link.
-    match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => fs::read_to_string(path),
-        Ok(_) => Err(io::Error::other("authorized_keys must be a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error),
-    }
-}
-
-fn replace_keys(config_dir: &Path, contents: &str) -> io::Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(config_dir)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(contents.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(config_dir.join(AUTHORIZED_KEYS))?;
-    Ok(())
-}
-
 pub fn remove(config_dir: &Path, id: MachineId) -> io::Result<bool> {
-    let contents = editable_keys(config_dir)?;
-    let kept: String = contents
-        .split_inclusive('\n')
-        .filter(|line| !parse_key(line).is_some_and(|(key, _)| key == id))
-        .collect();
-    if kept.len() == contents.len() {
-        return Ok(false);
-    }
-    replace_keys(config_dir, &kept)?;
-    coordinator::sync_committed_dir(config_dir);
-    Ok(true)
-}
-
-fn append_key(config_dir: &Path, id: MachineId, name: &str) -> io::Result<()> {
-    fs::create_dir_all(config_dir)?;
-    let mut contents = editable_keys(config_dir)?;
-    // Hand-edited files need not end with a newline. Never merge two grants.
-    if !contents.is_empty() && !contents.ends_with('\n') {
-        contents.push('\n');
-    }
-    let name = name.split_whitespace().collect::<Vec<_>>().join("-");
-    let name = if name.is_empty() { "unnamed" } else { &name };
-    contents.push_str(&format!("{id} {name}\n"));
-    replace_keys(config_dir, &contents)
+    peer_auth::remove_authorized(config_dir, id)
 }
 
 pub fn append_authorized(config_dir: &Path, id: MachineId, name: &str) -> io::Result<()> {
-    append_key(config_dir, id, name)?;
-    coordinator::sync_committed_dir(config_dir);
-    Ok(())
+    peer_auth::append_authorized(config_dir, id, name).map(|_| ())
 }
 
 /// Leave may drop the roster grant only after the direct grant is durable.
@@ -188,9 +122,9 @@ pub(crate) fn retain_direct_grant(
     extra: Option<&Path>,
 ) -> io::Result<()> {
     if !directly_authorized(config_dir, id, extra) {
-        append_key(config_dir, id, name)?;
+        peer_auth::append_authorized(config_dir, id, name)?;
     }
-    coordinator::sync_dir(config_dir)
+    peer_auth::sync_dir(config_dir)
 }
 
 #[cfg(test)]
@@ -207,7 +141,7 @@ mod tests {
         let extra = config_dir.path().join("operator-keys");
         let (paired, declared, stranger) = (id(1), id(2), id(3));
         append_authorized(config_dir.path(), paired, "laptop").unwrap();
-        fs::write(&extra, format!("# nix\n{declared} desktop\n")).unwrap();
+        std::fs::write(&extra, format!("# nix\n{declared} desktop\n")).unwrap();
 
         let dir = config_dir.path();
         let missing = dir.join("missing");

@@ -18,7 +18,7 @@ import {
   type TranscriptStep,
   type WorkSegment
 } from './groupSteps'
-import { toolHeader } from '../tool/toolHeader'
+import { groupVerb, toolHeader } from '../tool/toolHeader'
 
 const none = () => new Map()
 
@@ -815,7 +815,7 @@ test('promoted codemode script folds into a command JobStep even with pre-promot
     { code: 'const x = 1;\nawait tools.edit({});' },
     {
       job: 'bg_1',
-      fullOutput: 'artifact://1',
+      fullOutput: 'out://1',
       files: [
         {
           ledger: { path: '/repo/a.ts', sha256: 'abc', access: 'modify' },
@@ -911,4 +911,64 @@ test('transcriptJobs corrects kind to script after earlier kill mention and reco
     failedCalls: 1,
     toolCounts: [['read', 3]]
   })
+})
+
+test('artifact publish stays standalone while pull groups normally', () => {
+  const pull1 = done('p1', 'artifact', { action: 'pull', id: 'a1' }, null)
+  const pull2 = done('p2', 'artifact', { action: 'pull', id: 'a2' }, null)
+  const publish = done('pub', 'artifact', { action: 'publish', source: 'dist', title: 'Report' }, null)
+  const grouped = groupSteps([pull1, pull2, publish])
+  assert.equal(grouped.length, 2)
+  assert.equal(grouped[0].kind, 'toolGroup')
+  assert.equal(grouped[1].kind, 'tool')
+  assert.equal(grouped[1].id, 'pub')
+})
+
+test('groupVerb and toolHeader format artifact pull, publish, declined, and streaming-without-action calls', () => {
+  assert.equal(groupVerb('artifact', 2), 'Pulled 2 artifacts')
+  assert.equal(groupVerb('artifact', 1), 'Pulled 1 artifact')
+
+  const pullHeader = toolHeader(
+    done('pull1', 'artifact', { action: 'pull', id: 'my-report', host: 'share.example' }, null),
+    '/repo'
+  )
+  assert.equal(pullHeader.verb, 'Pulled')
+  assert.equal(pullHeader.summary, 'my-report')
+  assert.equal(pullHeader.meta, 'share.example · 1ms')
+
+  const publishDone = toolHeader(
+    done(
+      'pub1',
+      'artifact',
+      { action: 'publish', source: 'dist', title: 'Arg Title' },
+      { status: 'published', hostId: 'h1', title: 'Published Title', version: 3 }
+    ),
+    '/repo'
+  )
+  assert.equal(publishDone.verb, 'Published')
+  assert.equal(publishDone.summary, 'Published Title')
+  assert.equal(publishDone.meta, 'v3 · 1ms')
+
+  const publishDeclined = toolHeader(
+    done(
+      'pub2',
+      'artifact',
+      { action: 'publish', source: 'dist', title: 'Arg Title' },
+      { status: 'declined', hostId: 'h1', title: 'Declined Title' }
+    ),
+    '/repo'
+  )
+  assert.equal(publishDeclined.verb, 'Declined')
+  assert.equal(publishDeclined.summary, 'Declined Title')
+
+  const publishBlocked = toolHeader(
+    done('pub3', 'artifact', { action: 'publish', source: 'dist', title: 'Fallback Title' }, null),
+    '/repo'
+  )
+  assert.equal(publishBlocked.verb, 'Published')
+  assert.equal(publishBlocked.summary, 'Fallback Title')
+
+  const streamingNoAction = toolHeader(tool('stream1', 'artifact'), '/repo')
+  assert.equal(streamingNoAction.verb, 'Calling')
+  assert.equal(streamingNoAction.summary, 'artifact')
 })

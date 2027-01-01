@@ -1,7 +1,7 @@
 import { locationKey, splitLocation } from '$lib/utils/location'
 import { isPathWithin } from '$lib/utils/paths'
 
-export type DiskTarget = { kind: 'disk'; path: string }
+export type DiskTarget = { kind: 'disk'; path: string; readOnly?: boolean }
 export type SnapshotTarget = { kind: 'snapshot'; filePath: string; gitRef: string; refLabel?: string }
 export type TextTarget = DiskTarget | SnapshotTarget | { kind: 'untitled'; name: string }
 

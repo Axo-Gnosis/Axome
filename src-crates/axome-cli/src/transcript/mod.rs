@@ -25,8 +25,8 @@ use crate::theme::{join_spans, truncate_str, wrap_line, wrap_text, Palette};
 
 pub use self::cards::{first_line_preview, format_duration_ms, format_tokens, summarize_tool_call};
 use self::cards::{
-    format_answer_footer, format_exit, render_ask_card, render_changes_card, render_review_card,
-    tool_result_extra,
+    format_answer_footer, format_exit, render_artifact_card, render_ask_card, render_changes_card,
+    render_review_card, tool_result_extra,
 };
 
 /// Rendered transcript output plus layout anchors for navigation & mouse clicks.
@@ -491,6 +491,28 @@ impl<'a> Writer<'a> {
             });
         }
 
+        // Pending artifact publish approval card directly in transcript.
+        if let (Some(approval), Some(draft)) = (
+            chat.live.artifact_approvals.first(),
+            state.artifact_draft.as_ref(),
+        ) {
+            ensure_gap(&mut self.out);
+            let start = self.out.len();
+            render_artifact_card(
+                approval,
+                draft,
+                state.focus == crate::state::Focus::ArtifactCard,
+                palette,
+                w,
+                &mut self.out,
+            );
+            self.click_targets.push(ClickTarget {
+                line_start: start,
+                line_end: self.out.len(),
+                action: TranscriptAction::FocusArtifact,
+            });
+        }
+
         // Session-level files changed summary if per-turn groups didn't match.
         if let Some(changes) = state.changes.as_ref() {
             if !changes.session.is_empty() && changes.groups.is_empty() {
@@ -792,7 +814,7 @@ impl<'a> Writer<'a> {
                     self.flush_card(&mut card);
                     ensure_gap(&mut self.out);
                     self.out.push(
-                        palette.labeled_rule(&format!("Moved {blocks} block(s) to artifact://"), w),
+                        palette.labeled_rule(&format!("Moved {blocks} block(s) to out://"), w),
                     );
                 }
                 ChatEntryBody::Steps { call_id, steps } => {
@@ -2487,7 +2509,8 @@ impl Writer<'_> {
                         spans.push(palette.dim(format!("{display_title}{calls}")));
                         self.out.push(Line::from(spans));
                     } else {
-                        let mut spans = vec![Span::raw("  "), palette.accent_soft("▾"), Span::raw(" ")];
+                        let mut spans =
+                            vec![Span::raw("  "), palette.accent_soft("▾"), Span::raw(" ")];
                         if let Some(glyph) = status_glyph {
                             spans.push(glyph);
                             spans.push(Span::raw(" "));
@@ -4541,6 +4564,198 @@ mod tests {
         assert!(
             e_t1 < e_tool1 && e_tool1 < e_t2 && e_t2 < e_tool2 && e_tool2 < e_t3,
             "expected chronological order in expanded live turn:\n{expanded}"
+        );
+    }
+
+    #[test]
+    fn renders_pending_artifact_approval_card_with_audit_and_options() {
+        use crate::theme::ThemeMode;
+        use axome_protocol::share::{
+            ArtifactAuditFinding, ArtifactAuditReport, ArtifactAuditSeverity, ArtifactCsp,
+            ArtifactExpiry, ArtifactFileEntry,
+        };
+
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let rich = MarkdownRenderer::new(palette);
+        let render_text = |state: &AppState| {
+            let mut store = ImageStore::for_tests(false, false);
+            render_transcript(state, &palette, &rich, 120, 40, &mut store)
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let findings: Vec<_> = (1..=6)
+            .map(|i| ArtifactAuditFinding {
+                severity: if i == 1 {
+                    ArtifactAuditSeverity::Block
+                } else {
+                    ArtifactAuditSeverity::Warning
+                },
+                kind: format!("secret-{i}"),
+                path: format!("src/file-{i}.js"),
+                detail: format!("detail-{i}"),
+            })
+            .collect();
+        let approval = axome_protocol::share::ChatArtifactApproval {
+            next_version: 2,
+            title: "Bench Report".into(),
+            suggested_random_id: "rand9".into(),
+            default_expiry: ArtifactExpiry::Days7,
+            csp: ArtifactCsp::External {
+                connect_src: vec!["https://api.example".into()],
+                img_src: vec!["https://cdn.example".into()],
+                script_src: vec!["https://scripts.example".into()],
+            },
+            files: vec![
+                ArtifactFileEntry {
+                    path: "index.html".into(),
+                    blake3: "aaa".into(),
+                    size: 1024,
+                    content_type: "text/html".into(),
+                    is_entry: true,
+                },
+                ArtifactFileEntry {
+                    path: "data.json".into(),
+                    blake3: "bbb".into(),
+                    size: 1024,
+                    content_type: "application/json".into(),
+                    is_entry: false,
+                },
+            ],
+            total_bytes: 2048,
+            audit: ArtifactAuditReport {
+                findings,
+                scrubbed_paths: 2,
+                has_escalation: true,
+                escalation_reasons: vec!["external script origin".into()],
+            },
+            allow_auto_approve: true,
+            auto_approve_default: false,
+            ..crate::state::test_artifact_approval("pub-1")
+        };
+
+        let mut state = AppState::new("/repo/test".into());
+        let mut chat = crate::state::test_chat();
+        chat.live.artifact_approvals = vec![approval];
+        state.install_chat(Box::new(chat));
+        state.focus = crate::state::Focus::ArtifactCard;
+        state.artifact_draft.as_mut().unwrap().auto_approve = true;
+
+        let out = render_text(&state);
+        assert!(
+            out.contains("Publish Bench Report · v2"),
+            "missing title/version:\n{out}"
+        );
+        assert!(
+            out.contains("Personal (share.example)"),
+            "missing host:\n{out}"
+        );
+        assert!(
+            out.contains("2 files · 2.0 KiB"),
+            "missing file count/size:\n{out}"
+        );
+        assert!(
+            out.contains("! Audit: external script origin"),
+            "missing escalation:\n{out}"
+        );
+        assert!(
+            out.contains("secret-1") && out.contains("src/file-1.js") && out.contains("detail-1"),
+            "missing finding row:\n{out}"
+        );
+        assert!(
+            out.contains("secret-5") && !out.contains("secret-6"),
+            "findings should cap at 5:\n{out}"
+        );
+        assert!(out.contains("+1 more"), "missing overflow count:\n{out}");
+        assert!(
+            out.contains("https://api.example")
+                && out.contains("https://cdn.example")
+                && out.contains("https://scripts.example"),
+            "missing external CSP origins:\n{out}"
+        );
+        assert!(
+            out.contains("2 local paths"),
+            "missing scrubbed count:\n{out}"
+        );
+        assert!(
+            out.contains("Auto-approve: [x]"),
+            "missing auto-approve toggle:\n{out}"
+        );
+        assert!(
+            out.contains("Slug: (random: rand9"),
+            "missing slug prompt:\n{out}"
+        );
+        assert!(
+            out.contains("24h")
+                && out.contains("7d")
+                && out.contains("30d")
+                && out.contains("90d")
+                && out.contains("Never"),
+            "missing expiry options:\n{out}"
+        );
+        assert!(out.contains("(Alt+P focus · Enter approve · Space auto-approve · Tab expiry · s slug · Alt+D decline)"), "missing hint:\n{out}");
+
+        // Editing slug swaps shortcut hint.
+        state.artifact_draft.as_mut().unwrap().editing_slug = true;
+        let out = render_text(&state);
+        assert!(
+            out.contains("(Enter/Esc done editing slug · Ctrl+U clear)"),
+            "missing editing slug hint:\n{out}"
+        );
+        state.artifact_draft.as_mut().unwrap().editing_slug = false;
+
+        // Scrubbed-only does not print "0 findings" or "Audit: clean".
+        let mut scrubbed = crate::state::test_artifact_approval("pub-scrub");
+        scrubbed.audit.scrubbed_paths = 1;
+        let mut live = state.chat.as_ref().unwrap().live.clone();
+        live.artifact_approvals = vec![scrubbed];
+        state.apply_chat_event(axome_protocol::chat::ChatEvent::Live {
+            live: Box::new(live.clone()),
+        });
+        let out = render_text(&state);
+        assert!(
+            !out.contains("0 findings"),
+            "scrubbed-only should not print 0 findings:\n{out}"
+        );
+        assert!(
+            !out.contains("Audit: clean"),
+            "scrubbed-only should not print Audit: clean:\n{out}"
+        );
+        assert!(
+            out.contains("1 local path"),
+            "missing singular scrubbed count:\n{out}"
+        );
+
+        // existing_id hides slug input & hint; allow_auto_approve=false hides toggle & hint.
+        let mut existing = crate::state::test_artifact_approval("pub-2");
+        existing.existing_id = Some("live-id".into());
+        existing.allow_auto_approve = false;
+        live.artifact_approvals = vec![existing];
+        state.apply_chat_event(axome_protocol::chat::ChatEvent::Live {
+            live: Box::new(live),
+        });
+        let out = render_text(&state);
+        assert!(out.contains("update live-id"), "missing update id:\n{out}");
+        assert!(out.contains("Audit: clean"), "missing clean audit:\n{out}");
+        assert!(
+            !out.contains("Auto-approve:"),
+            "auto-approve should be hidden:\n{out}"
+        );
+        assert!(
+            !out.contains("Slug:"),
+            "slug should be hidden for update:\n{out}"
+        );
+        assert!(
+            out.contains("(Alt+P focus · Enter approve · Tab expiry · Alt+D decline)"),
+            "hint should omit disabled actions:\n{out}"
         );
     }
 }

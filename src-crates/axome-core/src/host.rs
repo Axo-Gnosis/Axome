@@ -3,11 +3,23 @@ use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::completed_runs::{CompletedRun, CompletedRunStore};
 use crate::services::integrations::IntegrationService;
 use crate::services::{
-    axo::AxoService, browser_kit::BrowserThemeStore, db::DatabaseService, env::EnvironmentService,
-    file_watcher::FileWatcherService, files::FileService, git::GitService,
-    git_watcher::GitWatcherService, lsp::LspService, notes::NotesService, predict::PredictService,
-    pty::PtyService, runs::RunCoordinator, session_index::SessionIndexService,
-    settings_watcher::SettingsWatcherService, tasks::TaskService,
+    axo::AxoService,
+    browser_kit::BrowserThemeStore,
+    db::DatabaseService,
+    env::EnvironmentService,
+    file_watcher::FileWatcherService,
+    files::FileService,
+    git::GitService,
+    git_watcher::GitWatcherService,
+    lsp::LspService,
+    notes::NotesService,
+    predict::PredictService,
+    pty::PtyService,
+    runs::RunCoordinator,
+    session_index::SessionIndexService,
+    settings_watcher::SettingsWatcherService,
+    share::{NoopShareBackend, ShareBackend, ShareService},
+    tasks::TaskService,
 };
 use crate::HostDirs;
 use axome_protocol::server_config::Supervision;
@@ -34,6 +46,7 @@ pub struct HostOptions {
     /// that ran hundreds of tasks today must not fill its disk either way.
     pub completed_runs_kept: usize,
     pub completed_run_age: chrono::Duration,
+    pub share_backend: Arc<dyn ShareBackend>,
 }
 
 impl HostOptions {
@@ -45,6 +58,7 @@ impl HostOptions {
             bun: None,
             completed_runs_kept: 200,
             completed_run_age: chrono::Duration::days(7),
+            share_backend: Arc::new(NoopShareBackend),
         }
     }
 }
@@ -69,6 +83,7 @@ pub struct Host {
     pub(crate) axo: Arc<AxoService>,
     pub(crate) browser: Arc<axome_browser::BrowserService>,
     pub(crate) browser_kit: Arc<BrowserThemeStore>,
+    pub(crate) share: Arc<ShareService>,
     pub(crate) memory: Arc<crate::services::memory::MemoryService>,
     pub(crate) notes: Arc<NotesService>,
     pub(crate) predict: Arc<PredictService>,
@@ -95,6 +110,12 @@ impl Host {
                 )),
             },
         ));
+        let share = Arc::new(ShareService::new(
+            options.share_backend,
+            dirs.clone(),
+            Arc::clone(&browser_kit),
+            Arc::clone(&events),
+        ));
         let axo = AxoService::new(
             Arc::clone(&db),
             dirs.clone(),
@@ -103,6 +124,7 @@ impl Host {
             Arc::clone(&events),
             Arc::clone(&notes),
             Arc::clone(&browser),
+            Arc::clone(&share),
         );
         let admission = Arc::new(tokio::sync::RwLock::new(()));
         let session_index = SessionIndexService::new(
@@ -168,12 +190,17 @@ impl Host {
             axo,
             browser,
             browser_kit,
+            share,
             memory,
             predict,
             nix_eval_locks: Mutex::new(HashSet::new()),
             events,
             dirs,
         })
+    }
+
+    pub fn notify_share_hosts_changed(&self) {
+        self.axo.refresh_share_registrations();
     }
 
     pub(crate) fn emit(&self, event: HostEvent) {

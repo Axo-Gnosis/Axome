@@ -17,6 +17,7 @@
   import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import NotificationsApplet from '$lib/features/app-shell/sidebar/applets/NotificationsApplet.svelte'
   import MachinesApplet from './applets/MachinesApplet.svelte'
+  import SharesApplet from './applets/SharesApplet.svelte'
   import SubscriptionsApplet from '$lib/features/app-shell/sidebar/applets/SubscriptionsApplet.svelte'
   import RailButton from '$lib/features/app-shell/sidebar/RailButton.svelte'
   import AppInfo from './AppInfo.svelte'
@@ -51,9 +52,16 @@
   let pointerInside = $state(false)
   let appInfoOpen = $state(false)
   let serverOpen = $state(false)
+  let sharesOpen = $state(false)
   let subsOpen = $state(false)
   let keepFloatingOpen = $derived(
-    resizing || navigator?.isHoldingDrawerOpen() || appInfoOpen || serverOpen || subsOpen || isNotificationCenterOpen()
+    resizing ||
+      navigator?.isHoldingDrawerOpen() ||
+      appInfoOpen ||
+      serverOpen ||
+      sharesOpen ||
+      subsOpen ||
+      isNotificationCenterOpen()
   )
   let floatingVisible = $derived(hoverOpen || keepFloatingOpen)
   let closeTimer: ReturnType<typeof setTimeout> | null = null
@@ -226,6 +234,7 @@
         <NotificationsApplet side="top" anchor={footerEl} />
         <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
         <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
+        <SharesApplet bind:open={sharesOpen} side="top" anchor={footerEl} />
       </div>
       <IconButton
         size="md"

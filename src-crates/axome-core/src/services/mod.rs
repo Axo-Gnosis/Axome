@@ -27,6 +27,7 @@ pub(crate) mod session_index;
 pub mod settings;
 pub mod settings_resolution;
 pub mod settings_watcher;
+pub mod share;
 pub(crate) mod shells;
 pub mod tasks;
 pub mod theme;

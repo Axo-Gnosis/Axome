@@ -24,6 +24,7 @@ import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.s
 import { openBrowser } from '$lib/features/browser/state.svelte'
 import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
 import { openMachines } from '$lib/features/machines/actions'
+import { openSharingSettings } from '$lib/features/sharing/actions'
 import { toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
 import {
   isIndentRainbowEnabled,
@@ -90,6 +91,7 @@ import {
   RefreshIcon,
   Search01Icon,
   Settings01Icon,
+  Share08Icon,
   SquareArrowOutUpRightIcon,
   SquareChevronLeftIcon,
   SquareChevronRightIcon,
@@ -312,6 +314,14 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       icon: ServerIcon,
       keywords: ['manage', 'pair', 'remote', 'server'],
       run: openMachines
+    }),
+    appCommand({
+      id: 'shared-artifacts',
+      label: 'Shared Artifacts',
+      group: 'Places',
+      icon: Share08Icon,
+      keywords: ['share', 'artifacts', 'library', 'published', 'links', 'revoke', 'hosts', 'pair', 'settings'],
+      run: openSharingSettings
     }),
     appCommand({
       id: 'restart-axome-service',

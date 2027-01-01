@@ -1359,6 +1359,7 @@ fn image_mention(path: &str, folder: &Path) -> Option<std::path::PathBuf> {
 
 fn looks_like_file_mention(candidate: &str, folder: &Path) -> bool {
     if candidate.starts_with("local://")
+        || candidate.starts_with("out://")
         || candidate.starts_with("artifact://")
         || candidate.starts_with("skill://")
         || candidate.starts_with("memory://")
@@ -1412,6 +1413,18 @@ mod tests {
         assert_eq!(c.text(), "see\u{3000}@src/main.rs ");
 
         assert_eq!(active_token("a\u{3000}#rel", '#'), Some((4, "rel")));
+    }
+
+    #[test]
+    fn looks_like_file_mention_recognizes_out_and_artifact_schemes() {
+        let missing = Path::new("/nonexistent-axome-cli-test-dir");
+        assert!(looks_like_file_mention("out://123", missing));
+        assert!(looks_like_file_mention("artifact://my-report", missing));
+        assert!(looks_like_file_mention(
+            "artifact://my-report/index.html",
+            missing
+        ));
+        assert!(!looks_like_file_mention("unknown://123", missing));
     }
 
     #[test]

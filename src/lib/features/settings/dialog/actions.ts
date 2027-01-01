@@ -13,3 +13,7 @@ export function openSettingsPageFor(page: string, folderPath: string | null): vo
 export function openExtensionSettings(target: dialog.ExtensionSettingsTarget): void {
   dialog.openExtensionSettings(target, getActiveFolderPath())
 }
+
+export function openArtifactSettings(target: dialog.ArtifactDetailTarget): void {
+  dialog.openArtifactSettings(target, getActiveFolderPath())
+}

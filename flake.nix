@@ -123,6 +123,12 @@
             src = ./.;
           };
 
+          axome-share = pkgs.callPackage ./nix/pkgs/axome-share.nix {
+            inherit craneLib version;
+            inherit (common) workspaceSourceFilter;
+            src = ./.;
+          };
+
         in
         {
           inherit
@@ -130,6 +136,7 @@
             axome
             axome-desktop-unwrapped
             axome-server
+            axome-share
             axome-cli
             ;
           frontend-web = webFrontend;
@@ -137,7 +144,10 @@
         }
       );
 
-      nixosModules.axome-server = import ./nix/modules/axome-server.nix { inherit self; };
+      nixosModules = {
+        axome-server = import ./nix/modules/axome-server.nix { inherit self; };
+        axome-share = import ./nix/modules/axome-share.nix { inherit self; };
+      };
       homeManagerModules = rec {
         # Keyed so a configuration importing it from several places (desktop and server) gets it once.
         axome = {

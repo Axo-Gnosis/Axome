@@ -83,6 +83,7 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// The optional authority names who may call the row; without it, any paired
 /// client may. `local`: only clients on the destination's computer.
 /// `unpaired`: also a machine that has not paired yet.
+/// `share_host`: only a paired `axome-share` host syncing coordinator policy.
 ///
 /// The envelope selects the destination. The route key says which handler
 /// the destination's dispatch generates; it supports exactly these:
@@ -168,6 +169,57 @@ macro_rules! axome_rpc_ops {
             MembersList => members_list() -> Vec<$crate::machines::Member>;
             #[route(manual)] #[authority(local)]
             MemberRemove => member_remove(id: String) -> ();
+            #[route(manual)] #[authority(share_host)]
+            SharePublishersSync => share_publishers_sync() -> Vec<String>;
+            #[route(manual)] #[authority(local)]
+            ShareHostPair => share_host_pair(link: String, name: String, share_with_fleet: bool) -> $crate::share::ShareHost;
+            #[route(manual)] #[authority(local)]
+            ShareHostRemove => share_host_remove(id: String) -> ();
+            #[route(manual)] #[authority(local)]
+            ShareHostSetDefault => share_host_set_default(id: String) -> ();
+            #[route(host)]
+            ShareHostsList => share_hosts_list() -> Vec<$crate::share::ShareHost>;
+            #[route(host)]
+            ShareHostsStatus => share_hosts_status() -> Vec<$crate::share::ShareHostStatus>;
+            #[route(host)]
+            ShareHostTest => share_host_test(id: String) -> $crate::share::ShareHostStatus;
+            #[route(host)]
+            ShareArtifactsList => share_artifacts_list(host_id: Option<String>) -> Vec<$crate::share::ArtifactSummary>;
+            #[route(host)]
+            ShareArtifactInspect => share_artifact_inspect(host_id: String, id: String) -> $crate::share::ArtifactDetail;
+            #[route(manual)] #[authority(local)]
+            ShareArtifactDownload => share_artifact_download(host_id: String, id: String, destination: String) -> String;
+            #[route(host)]
+            ShareArtifactUpdate => share_artifact_update(
+                host_id: String,
+                id: String,
+                title: Option<String>,
+                new_slug: Option<String>,
+                expiry: Option<$crate::share::ArtifactExpiry>,
+                lock_csp_self_contained: bool,
+            ) -> $crate::share::ArtifactDetail;
+            #[route(host)]
+            ShareArtifactSetPassword => share_artifact_set_password(
+                host_id: String,
+                id: String,
+                password: Option<String>,
+            ) -> $crate::share::ArtifactDetail;
+            #[route(host)]
+            ShareArtifactRollback => share_artifact_rollback(
+                host_id: String,
+                id: String,
+                version: u32,
+            ) -> $crate::share::ArtifactDetail;
+            #[route(host)]
+            ShareArtifactDropVersion => share_artifact_drop_version(
+                host_id: String,
+                id: String,
+                version: u32,
+            ) -> $crate::share::ArtifactDetail;
+            #[route(host)]
+            ShareArtifactRevoke => share_artifact_revoke(host_id: String, id: String) -> ();
+            #[route(host)]
+            ShareArtifactRevokeAll => share_artifact_revoke_all(host_id: String) -> u32;
             #[route(host)]
             SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(host)]
@@ -599,6 +651,10 @@ macro_rules! axome_rpc_ops {
                 settings: $crate::settings::PredictSettings,
             ) -> $crate::settings::PredictSettings;
             #[route(host)]
+            SettingsSetSharing => settings_set_sharing(
+                settings: $crate::settings::ShareSettings,
+            ) -> $crate::settings::ShareSettings;
+            #[route(host)]
             AxoSearchKeySet => axo_search_key_set(provider: String, key: String) -> ();
             #[route(host)]
             AxoSearchKeyRemove => axo_search_key_remove(provider: String) -> ();
@@ -764,6 +820,12 @@ macro_rules! axome_rpc_ops {
             ChatReviseResult => chat_revise_result(folder_path: String, session_id: String, call_id: String, feedback: String) -> ();
             #[route(folder_path)]
             ChatAcceptPlan => chat_accept_plan(folder_path: String, session_id: String, call_id: String, save_as: String, then: $crate::chat::ChatPlanThen) -> String;
+            #[route(folder_path)]
+            ChatArtifactApprove => chat_artifact_approve(folder_path: String, session_id: String, call_id: String, input: $crate::share::ArtifactApproveInput) -> ();
+            #[route(folder_path)]
+            ChatArtifactDecline => chat_artifact_decline(folder_path: String, session_id: String, call_id: String, reason: Option<String>) -> ();
+            #[route(folder_path)]
+            ChatArtifactSetAutoApprove => chat_artifact_set_auto_approve(folder_path: String, session_id: String, artifact_id: String, enabled: bool) -> ();
             #[route(folder_path)]
             ChatChanges => chat_changes(folder_path: String, session_id: String, groups: Vec<$crate::chat::ChatChangeGroup>) -> $crate::chat::ChatChanges;
             #[route(folder_path)]
@@ -1054,6 +1116,7 @@ pub enum EventFrame {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum HostEventWire {
     MachinesChanged(()),
+    SharesChanged(()),
     ServiceConfigChanged(()),
     FilesChanged(crate::files::FilesChangedEvent),
     FileMoved {
@@ -1190,6 +1253,16 @@ pub enum WireError {
     TooLarge {
         size: u64,
         limit: u64,
+    },
+    /// A custom artifact subdomain slug is already claimed on the share host.
+    ShareSlugTaken {
+        slug: String,
+        message: String,
+    },
+    /// A configured share host could not be reached or rejected the request.
+    ShareHostUnavailable {
+        host: String,
+        message: String,
     },
 }
 

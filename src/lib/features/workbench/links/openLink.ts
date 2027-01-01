@@ -10,9 +10,10 @@ import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features
 import { openNewBrowserTab } from '$lib/features/workbench/surfaces/browser/service.svelte'
 import { platform } from '$lib/platform'
 import { isLocalhostUrl, parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
-import { decodeUrlPath, isSchemeUrl, NOTE_SCHEME, parseNoteUrl } from '$lib/utils/urls'
+import { decodeUrlPath, isSchemeUrl, NOTE_SCHEME, parseArtifactUrl, parseNoteUrl } from '$lib/utils/urls'
 import { resolveMarkdownLocalPath } from '$lib/utils/mediaAssets'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
+import { openSharedArtifact } from '$lib/features/sharing/actions'
 import { diskLocation } from '$lib/features/workbench/document'
 
 /**
@@ -118,6 +119,17 @@ export async function openLink(
     if (target.kind === 'uri' && target.scheme === 'note') {
       return { handled: true, opened: await openNoteLink(target.url ?? rawTarget, folderPath) }
     }
+    if (target.kind === 'uri' && target.scheme === 'artifact') {
+      const parsed = parseArtifactUrl(target.url ?? rawTarget)
+      if (!parsed) throw new Error(`Cannot open ${rawTarget}`)
+      if (parsed.path === null) {
+        openSharedArtifact(parsed.id, undefined, owner ? hostOf(owner.folderPath) : null)
+        return { handled: true, opened: true }
+      }
+      if (!owner?.sessionId) {
+        throw new Error(`No active session to open ${rawTarget}`)
+      }
+    }
     const scheme = target.scheme
     if (owner?.sessionId && scheme && !['http', 'https', 'file', 'axome', 'issue', 'pr'].includes(scheme)) {
       const location = parseFilePathAndLocation(target.url ?? rawTarget)
@@ -125,12 +137,17 @@ export async function openLink(
       if (resolved.kind === 'file') {
         const opened = resolved.isDir
           ? (await openFolder(await resolveFileLocationPath(resolved.path, folderPath))) !== null
-          : await openFileLocation(resolved.path, location.reveal, folderPath)
+          : await openFileLocation(resolved.path, location.reveal, folderPath, folderPath, {
+              readOnly: resolved.readOnly
+            })
         return { handled: true, opened }
       }
       if (resolved.kind === 'virtual') {
         notify.info(rawTarget, resolved.text)
         return { handled: true, opened: true }
+      }
+      if (scheme === 'artifact') {
+        throw new Error(`Could not resolve ${rawTarget}`)
       }
     }
     if (target.kind === 'anchor') {
@@ -291,7 +308,8 @@ export async function openFileLocation(
   filePath: string,
   reveal?: TextRevealTarget | null,
   folderPath?: string | null,
-  resolveFrom = folderPath
+  resolveFrom = folderPath,
+  options: { readOnly?: boolean } = {}
 ): Promise<boolean> {
   try {
     const targetPath = await resolveFileLocationPath(filePath, resolveFrom)
@@ -315,12 +333,13 @@ export async function openFileLocation(
     const stat = await backend.files.stat(parent.path, entry.filePath)
     if (!stat.regular) throw new Error(`Not a regular file: "${displayLocation(filePath)}"`)
     if (folderPath) {
-      await openDiskFile(folderPath, absolutePath, { temporary: false, reveal })
+      await openDiskFile(folderPath, absolutePath, { temporary: false, reveal, readOnly: options.readOnly })
       return true
     }
     return (
-      (await openInFolder(parent.path, (owner) => openDiskFile(owner, absolutePath, { temporary: false, reveal }))) !==
-      null
+      (await openInFolder(parent.path, (owner) =>
+        openDiskFile(owner, absolutePath, { temporary: false, reveal, readOnly: options.readOnly })
+      )) !== null
     )
   } catch (error) {
     notify.error('Cannot open file', getErrorMessage(error))

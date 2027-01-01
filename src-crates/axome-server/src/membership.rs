@@ -8,6 +8,7 @@ use axome_protocol::{
     machines::{Machine, MachineSource, MemberList, MemberMachine, MemberSync, Membership},
     rpc::{EventFrame, HostEventWire, WireError},
     server_config::SharedRelay,
+    share::SharedShareHost,
 };
 use chrono::Utc;
 use futures_util::{FutureExt, StreamExt};
@@ -26,6 +27,8 @@ struct Mirror {
     synced_at: String,
     machines: Vec<MemberMachine>,
     relays: Vec<SharedRelay>,
+    #[serde(default)]
+    share_hosts: Vec<SharedShareHost>,
 }
 
 fn read(data: &Path) -> io::Result<Option<Mirror>> {
@@ -39,6 +42,7 @@ impl Mirror {
             synced_at: Utc::now().to_rfc3339(),
             machines: list.machines,
             relays: list.relays,
+            share_hosts: list.share_hosts,
         }
     }
 
@@ -65,6 +69,10 @@ impl Mirror {
 
 pub(crate) fn relays(data: &Path) -> io::Result<Vec<SharedRelay>> {
     Ok(read(data)?.map(|m| m.relays).unwrap_or_default())
+}
+
+pub(crate) fn share_hosts(data: &Path) -> io::Result<Vec<SharedShareHost>> {
+    Ok(read(data)?.map(|m| m.share_hosts).unwrap_or_default())
 }
 
 pub(crate) fn authorized(data: &Path, id: &str) -> bool {
@@ -157,6 +165,7 @@ pub(crate) async fn join(
     let list = MemberList {
         machines: Vec::new(),
         relays,
+        share_hosts: Vec::new(),
     };
     update(context, Some(Mirror::new(key, list))).await?;
     let (ready, first) = oneshot::channel();
@@ -342,7 +351,7 @@ async fn follow(
 
 /// Under the pairing lock, so a concurrent direct grant or revocation cannot
 /// race the effective access check after replacing the mirror.
-fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Machine>, bool)> {
+fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Machine>, bool, bool)> {
     let data = &context.dirs.data;
     let previous = read(data)?;
     if let Some(mirror) = &next {
@@ -352,6 +361,8 @@ fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Mach
         coordinator::sync_committed_dir(data);
     }
     let relays_changed = previous.as_ref().map(|m| &m.relays) != next.as_ref().map(|m| &m.relays);
+    let share_hosts_changed =
+        previous.as_ref().map(|m| &m.share_hosts) != next.as_ref().map(|m| &m.share_hosts);
     if let Some(previous) = previous {
         let retained = next.as_ref().map(Mirror::grants).unwrap_or_default();
         let mut removed = previous.grants();
@@ -376,18 +387,23 @@ fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Mach
     Ok((
         next.map(Mirror::destinations).unwrap_or_default(),
         relays_changed,
+        share_hosts_changed,
     ))
 }
 
 /// NotMember runs inside the worker, so this must never acquire the
 /// membership lock held by join and stop.
 async fn update(context: &Arc<ServerContext>, next: Option<Mirror>) -> Result<(), ApiError> {
-    let (machines, relays_changed) = {
+    let (machines, relays_changed, share_hosts_changed) = {
         let _pairing = context.pairing.lock().await;
         let context = context.clone();
         tokio::task::spawn_blocking(move || commit(&context, next)).await??
     };
     context.mirror_changed(machines).await;
+    if share_hosts_changed {
+        context.share_backend.refresh_async().await;
+        context.shares_changed();
+    }
     if relays_changed {
         context.config_changed();
         // The slot owns retries even after leave or NotMember stops this worker.
@@ -439,6 +455,10 @@ mod tests {
         let (key, managed) = resumable(&dirs.data, false)?;
         assert_eq!(key, Some(coordinator));
         assert_eq!(managed.len(), 1);
+        let share_backend = Arc::new(crate::share::IrohShareBackend::new(
+            dirs.clone(),
+            "test".into(),
+        ));
         let context = Arc::new(ServerContext::new(
             identity.id(),
             identity,
@@ -446,6 +466,7 @@ mod tests {
             config,
             tokio::sync::broadcast::channel(16).0,
             managed,
+            share_backend,
         ));
         let network = context.network.get(&context).await?;
         let mut revoked = context.revoked.subscribe();

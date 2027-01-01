@@ -2,6 +2,8 @@ pub mod client;
 pub mod identity;
 pub mod local;
 mod ops;
+pub mod peer_auth;
+pub mod relay;
 pub mod transport;
 pub mod wire;
 

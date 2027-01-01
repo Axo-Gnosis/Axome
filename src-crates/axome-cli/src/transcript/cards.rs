@@ -6,17 +6,19 @@ use axome_protocol::{
         ChatAskBlock, ChatCommandExit, ChatDeliverable, ChatQuestions, ChatReview, ChatServiceTier,
     },
     file_diff::GitStatus,
+    share::{format_bytes, ArtifactAuditSeverity, ArtifactCsp, ChatArtifactApproval},
 };
 use ratatui::text::{Line, Span};
 
 use crate::markdown::MarkdownRenderer;
 use crate::state::{
-    change_display_path, tier_label, AskDraft, ClickTarget, ReviewDraft, ReviewField,
-    TranscriptAction,
+    change_display_path, tier_label, ArtifactApprovalDraft, AskDraft, ClickTarget, ReviewDraft,
+    ReviewField, TranscriptAction,
 };
 use crate::theme::{join_spans, wrap_line, wrap_text, Palette};
 
 const MAX_INLINE_CHANGED_FILES: usize = 20;
+const MAX_INLINE_AUDIT_FINDINGS: usize = 5;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_changes_card(
@@ -419,6 +421,195 @@ pub(super) fn render_review_card(
     let mut act_spans = vec![Span::raw("  │ ")];
     act_spans.extend(join_spans(rendered_actions, Span::raw(" ")).spans);
     out.push(Line::from(act_spans));
+    out.push(Line::from(vec![
+        Span::raw("  "),
+        palette.border("╰────────────────────────────────────"),
+    ]));
+}
+
+pub(super) fn render_artifact_card(
+    approval: &ChatArtifactApproval,
+    draft: &ArtifactApprovalDraft,
+    focused: bool,
+    palette: &Palette,
+    w: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let title = format!("Publish {} · v{} ", approval.title, approval.next_version);
+    let border = if focused {
+        palette.border_focus(format!("╭─ {title}"))
+    } else {
+        palette.border(format!("╭─ {title}"))
+    };
+    out.push(Line::from(vec![Span::raw("  "), border]));
+
+    let file_count = approval.files.len();
+    let file_word = if file_count == 1 { "file" } else { "files" };
+    let mut target = format!(
+        "{} ({}) · {file_count} {file_word} · {}",
+        approval.host_name,
+        approval.base_domain,
+        format_bytes(approval.total_bytes),
+    );
+    if let Some(id) = approval.existing_id.as_deref() {
+        target.push_str(&format!(" · update {id}"));
+    }
+    for wrapped in wrap_text(&target, w.saturating_sub(6)) {
+        out.push(Line::from(vec![Span::raw("  │ "), palette.dim(wrapped)]));
+    }
+
+    let has_external_csp = !matches!(approval.csp, ArtifactCsp::SelfContained);
+    let is_clean = !approval.audit.has_escalation
+        && approval.audit.findings.is_empty()
+        && approval.audit.scrubbed_paths == 0
+        && !has_external_csp;
+
+    if is_clean {
+        out.push(Line::from(vec![
+            Span::raw("  │ "),
+            palette.ok("Audit: clean"),
+        ]));
+    } else {
+        if approval.audit.has_escalation {
+            let reasons = if approval.audit.escalation_reasons.is_empty() {
+                "escalation flagged".to_owned()
+            } else {
+                approval.audit.escalation_reasons.join("; ")
+            };
+            for wrapped in wrap_text(&format!("! Audit: {reasons}"), w.saturating_sub(6)) {
+                out.push(Line::from(vec![Span::raw("  │ "), palette.warn(wrapped)]));
+            }
+        }
+
+        if !approval.audit.findings.is_empty() {
+            for finding in approval
+                .audit
+                .findings
+                .iter()
+                .take(MAX_INLINE_AUDIT_FINDINGS)
+            {
+                let text = format!(
+                    "  [{}] {}: {} ({})",
+                    finding.kind,
+                    finding.path,
+                    finding.detail,
+                    match finding.severity {
+                        ArtifactAuditSeverity::Block => "block",
+                        ArtifactAuditSeverity::Warning => "warn",
+                    }
+                );
+                let style = |s: String| match finding.severity {
+                    ArtifactAuditSeverity::Block => palette.err(s),
+                    ArtifactAuditSeverity::Warning => palette.warn(s),
+                };
+                for wrapped in wrap_text(&text, w.saturating_sub(6)) {
+                    out.push(Line::from(vec![Span::raw("  │ "), style(wrapped)]));
+                }
+            }
+            if approval.audit.findings.len() > MAX_INLINE_AUDIT_FINDINGS {
+                let more = approval.audit.findings.len() - MAX_INLINE_AUDIT_FINDINGS;
+                out.push(Line::from(vec![
+                    Span::raw("  │ "),
+                    palette.muted(format!("  … +{more} more")),
+                ]));
+            }
+        }
+
+        if let ArtifactCsp::External {
+            connect_src,
+            img_src,
+            script_src,
+        } = &approval.csp
+        {
+            let mut origins = Vec::new();
+            if !connect_src.is_empty() {
+                origins.push(format!("connect-src {}", connect_src.join(", ")));
+            }
+            if !img_src.is_empty() {
+                origins.push(format!("img-src {}", img_src.join(", ")));
+            }
+            if !script_src.is_empty() {
+                origins.push(format!("script-src {}", script_src.join(", ")));
+            }
+            let text = if origins.is_empty() {
+                "CSP: external".to_owned()
+            } else {
+                format!("CSP: {}", origins.join(" · "))
+            };
+            for wrapped in wrap_text(&text, w.saturating_sub(6)) {
+                out.push(Line::from(vec![Span::raw("  │ "), palette.dim(wrapped)]));
+            }
+        }
+
+        if approval.audit.scrubbed_paths > 0 {
+            let n = approval.audit.scrubbed_paths;
+            let word = if n == 1 { "path" } else { "paths" };
+            out.push(Line::from(vec![
+                Span::raw("  │ "),
+                palette.dim(format!("Scrubbed: {n} local {word}")),
+            ]));
+        }
+    }
+
+    if approval.allow_auto_approve {
+        let mark = if draft.auto_approve { "x" } else { " " };
+        out.push(Line::from(vec![
+            Span::raw("  │ "),
+            palette.dim(format!("Auto-approve: [{mark}]")),
+        ]));
+    }
+
+    if approval.existing_id.is_none() {
+        let slug_line = if draft.editing_slug {
+            format!("Slug: {}█", draft.custom_slug)
+        } else if !draft.custom_slug.is_empty() {
+            format!("Slug: {}", draft.custom_slug)
+        } else {
+            format!(
+                "Slug: (random: {} · press 's' to edit)",
+                approval.suggested_random_id
+            )
+        };
+        out.push(Line::from(vec![Span::raw("  │ "), palette.dim(slug_line)]));
+    }
+
+    let expiry_spans: Vec<Span<'static>> = ArtifactApprovalDraft::EXPIRIES
+        .iter()
+        .map(|expiry| {
+            let label = ArtifactApprovalDraft::expiry_label(*expiry);
+            if *expiry == draft.expiry {
+                if focused {
+                    palette.user_badge(format!(" {label} "))
+                } else {
+                    palette.accent_soft(format!("[{label}]"))
+                }
+            } else {
+                palette.muted(format!(" {label} "))
+            }
+        })
+        .collect();
+    let mut row = vec![Span::raw("  │ "), palette.dim("Expires: ")];
+    row.extend(join_spans(expiry_spans, Span::raw(" ")).spans);
+    out.push(Line::from(row));
+
+    let hint = if draft.editing_slug {
+        "(Enter/Esc done editing slug · Ctrl+U clear)".to_owned()
+    } else {
+        let mut parts = vec!["Alt+P focus", "Enter approve"];
+        if approval.allow_auto_approve {
+            parts.push("Space auto-approve");
+        }
+        parts.push("Tab expiry");
+        if approval.existing_id.is_none() {
+            parts.push("s slug");
+        }
+        parts.push("Alt+D decline");
+        format!("({})", parts.join(" · "))
+    };
+    for wrapped in wrap_text(&hint, w.saturating_sub(6)) {
+        out.push(Line::from(vec![Span::raw("  │ "), palette.muted(wrapped)]));
+    }
+
     out.push(Line::from(vec![
         Span::raw("  "),
         palette.border("╰────────────────────────────────────"),

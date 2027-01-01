@@ -7,6 +7,7 @@ import type {
   NixSettings,
   PredictSettings,
   SettingsPayload,
+  ShareSettings,
   ShellConfig,
   TypographySettings,
   WindowSettings
@@ -25,7 +26,7 @@ let settingsHost = $state<string | null>(null)
 let inFlightLoad: { host: string | null; promise: Promise<SettingsPayload> } | null = null
 let loadGeneration = 0
 
-type DesktopSettings = Pick<SettingsPayload, 'window' | 'typography' | 'predict'>
+type DesktopSettings = Pick<SettingsPayload, 'window' | 'typography' | 'predict' | 'sharing'>
 /** Load window settings from the local service so a paired service outage cannot affect fonts or chrome. */
 let desktopSettings = $state<DesktopSettings | null>(null)
 let desktopGeneration = 0
@@ -43,7 +44,12 @@ export async function loadDesktopSettings(): Promise<SettingsPayload> {
   const request = ++desktopGeneration
   const local = await backend.settings.get()
   if (request === desktopGeneration) {
-    desktopSettings = { window: local.window, typography: local.typography, predict: local.predict }
+    desktopSettings = {
+      window: local.window,
+      typography: local.typography,
+      predict: local.predict,
+      sharing: local.sharing
+    }
   }
   return local
 }
@@ -109,6 +115,13 @@ export async function savePredictSettings(nextSettings: PredictSettings) {
   const saved = await backend.settings.setPredict(nextSettings)
   if (desktopSettings) desktopSettings = { ...desktopSettings, predict: saved }
   if (settings && settingsHost === null) settings = { ...settings, predict: saved }
+  return saved
+}
+
+export async function saveSharingSettings(nextSettings: ShareSettings) {
+  const saved = await backend.settings.setSharing(nextSettings)
+  if (desktopSettings) desktopSettings = { ...desktopSettings, sharing: saved }
+  if (settings && settingsHost === null) settings = { ...settings, sharing: saved }
   return saved
 }
 

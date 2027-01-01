@@ -1,10 +1,13 @@
-use crate::endpoint::{parse_relay, Network};
+use crate::endpoint::Network;
 use crate::{
     context::{on_host, ServerContext},
     machines, membership,
 };
 use anyhow::{anyhow, bail, ensure, Context};
-use axome_client::{Identity, MachineId};
+use axome_client::{
+    relay::{resolve_relay, validate_relays},
+    Identity, MachineId,
+};
 use axome_core::{
     errors::ApiError,
     services::settings::{is_config_path_writable, patch_jsonc_key},
@@ -68,42 +71,8 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
     Ok(config)
 }
 
-fn validate_relays(relays: &[RelayConfig]) -> anyhow::Result<()> {
-    let mut urls = HashSet::new();
-    for relay in relays {
-        let parsed = parse_relay(&relay.url, relay.pin.as_deref(), relay.quic_port)?;
-        ensure!(
-            urls.insert(parsed.url),
-            "duplicate relay URL: {}",
-            relay.url
-        );
-        if let Some(path) = &relay.token_file {
-            ensure!(
-                relay.token.is_none(),
-                "set either token or tokenFile, not both"
-            );
-            ensure!(path.is_absolute(), "tokenFile must be an absolute path");
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn shared(relay: &RelayConfig) -> anyhow::Result<SharedRelay> {
-    let token = match &relay.token_file {
-        Some(path) => Some(
-            fs::read_to_string(path)
-                .with_context(|| format!("read relay token {}", path.display()))?
-                .trim()
-                .to_owned(),
-        ),
-        None => relay.token.clone(),
-    };
-    Ok(SharedRelay {
-        url: relay.url.clone(),
-        token,
-        pin: relay.pin.clone(),
-        quic_port: relay.quic_port,
-    })
+    Ok(resolve_relay(relay)?)
 }
 
 /// Where the service was asked to accept other machines and where it did.
@@ -431,9 +400,9 @@ async fn edit_relays(
 }
 
 pub(crate) async fn probe_relay(url: String) -> Result<RelayProbe, WireError> {
-    Ok(crate::endpoint::probe_relay(&url)
+    Ok(axome_client::relay::probe_relay(&url)
         .await
-        .map_err(|e| ApiError::InvalidArgument(format!("relay {url}: {e:#}")))?)
+        .map_err(|e| ApiError::InvalidArgument(format!("relay {url}: {e}")))?)
 }
 
 /// The service's key: the provisioned `identityFile`, else one

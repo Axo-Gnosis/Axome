@@ -1,0 +1,40 @@
+[package]
+name = "axome-share"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "axome_share"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axome-share"
+path = "src/main.rs"
+
+[dependencies]
+axome-protocol = { path = "../axome-protocol" }
+axome-client = { path = "../axome-client" }
+anyhow.workspace = true
+argon2.workspace = true
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "tokio", "tower-log", "tracing"] }
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }
+hex.workspace = true
+ipnet.workspace = true
+iroh.workspace = true
+jsonc-parser.workspace = true
+parking_lot.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "signal"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid.workspace = true

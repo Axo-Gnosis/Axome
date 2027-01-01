@@ -15,7 +15,7 @@ test('a folder move preserves file targets, literal paths and directory markers 
 })
 
 test('only a changed folder requires consent to remove note, session and saved references', () => {
-  const refs = ['note://id', 'note://id/file.png', 'local://plan.md', 'artifact://log']
+  const refs = ['note://id', 'note://id/file.png', 'local://plan.md', 'out://log', 'artifact://demo']
   const source: ChatPart[] = [...refs.map(file), { type: 'saved', url: 'attachment://shot.png', image: true }]
   assert.deepEqual(relocateDraftParts(source, '/repo', '/repo'), { parts: source, incompatible: [] })
   assert.deepEqual(relocateDraftParts(source, '/repo', '/other'), {

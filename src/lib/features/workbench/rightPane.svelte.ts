@@ -257,7 +257,18 @@ export function openTextTab(
       const existing = plan.occupant
       const promoted = !temporary && existing.temporary
       if (promoted) existing.temporary = false
-      activateTab(folderPath, plan.pane, existing.id, promoted)
+      let readOnlyChanged = false
+      if (
+        target.kind === 'disk' &&
+        target.readOnly &&
+        existing.target.kind === 'disk' &&
+        !existing.target.readOnly &&
+        !isTextSurfaceDirty(existing.id)
+      ) {
+        existing.target = { ...existing.target, readOnly: true }
+        readOnlyChanged = true
+      }
+      activateTab(folderPath, plan.pane, existing.id, promoted || readOnlyChanged)
       return existing.id
     }
     return commitTab(plan, {

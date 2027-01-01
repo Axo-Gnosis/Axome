@@ -6,8 +6,37 @@ import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 import { basename, dirname } from '$lib/utils/paths'
 import { fileReference } from './attachments'
 
+/** The `@@artifact` mention being typed at the end of the text before the caret; group 1 is what follows `@@`. */
+export const artifactMentionAt = /(?:^|\s)@@(\S*)$/
+
 /** The `@mention` being typed at the end of the text before the caret; group 1 is what follows `@`. */
-export const mentionAt = /(?:^|\s)@(\S*)$/
+export const mentionAt = /(?:^|\s)@(?!@)(\S*)$/
+
+/** If `text` is a single `https://<slug>.<baseDomain>(/.*)?` URL for a configured share host, returns `<slug>`. */
+export function matchShareUrl(text: string, hosts: readonly { baseDomain: string }[]): string | null {
+  const trimmed = text.trim()
+  if (!trimmed || /\s/.test(trimmed) || !hosts.length) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:') return null
+  const hostname = parsed.hostname.toLowerCase()
+  for (const host of hosts) {
+    const domain = host.baseDomain
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+|\.+$/g, '')
+    if (!domain) continue
+    const suffix = `.${domain}`
+    if (!hostname.endsWith(suffix)) continue
+    const slug = hostname.slice(0, -suffix.length)
+    if (slug && !slug.includes('.') && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(slug)) return slug
+  }
+  return null
+}
 
 /** A mention typed as `/…`, `~/…` or `../…` lists that folder on the chat's host instead of the project. */
 export const outsidePrefix = /^(\/|~\/|\.\.\/)/

@@ -124,7 +124,7 @@
               variant="text"
               size="xs"
               class="ms-auto px-0"
-              onclick={() => void openLink(`artifact://${selectedJob.kind.artifact}`, { folderPath, sessionId })}
+              onclick={() => void openLink(`out://${selectedJob.kind.output}`, { folderPath, sessionId })}
               >Open Full Output</Button
             >
           </div>

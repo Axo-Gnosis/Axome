@@ -55,6 +55,7 @@ test('host-qualified keys join only the corresponding live chats, not active dra
       pendingQuestions: index === 0 ? 0 : null,
       waitingAgentText: null,
       pendingReviews: 0,
+      pendingArtifactApprovals: 0,
       activeChildren: 0,
       activeCommands: 0
     }
@@ -305,6 +306,60 @@ test('urgent chats float to top inside a project under default sort', () => {
   )
   chats[1] = { ...chats[1], summary: { ...IDLE_CHAT_SUMMARY, tone: 'waiting', pendingQuestions: 1 } }
   assert.deepEqual(ids(sortProjectChats(chats, 'updated:desc')), ['older-waiting', 'mid-unread', 'newest-idle'])
+})
+
+test('pendingArtifactApprovals drives row state, statusText, urgency, and project attention', () => {
+  const idle = sample[0]
+  const artifact = {
+    ...idle,
+    summary: {
+      ...IDLE_CHAT_SUMMARY,
+      tone: 'waiting' as const,
+      pendingArtifactApprovals: 1,
+      waitingAgentText: 'Publish report'
+    }
+  }
+  const desc = describeRow(artifact)
+  assert.deepEqual(desc, { kind: 'artifact', label: 'Approve publish', detail: 'Publish report' })
+  assert.equal(rowNeedsSecondLine(artifact, desc, 'main'), true)
+  assert.equal(statusText(artifact, desc), 'Approve publish')
+
+  const questionAndArtifact = {
+    ...artifact,
+    summary: { ...artifact.summary, pendingQuestions: 1, pendingReviews: 1 }
+  }
+  assert.equal(statusText(questionAndArtifact, describeRow(questionAndArtifact)), 'Question · Review · Approve publish')
+
+  const reviewAndArtifact = {
+    ...artifact,
+    summary: { ...artifact.summary, pendingReviews: 1 }
+  }
+  assert.equal(statusText(reviewAndArtifact, describeRow(reviewAndArtifact)), 'Review · Approve publish')
+
+  const newerIdle = buildInboxItems([row('newer-idle', { updatedAt: daysAgo(0) })], [], view)[0]
+  const midUnread = buildInboxItems([row('mid-unread', { updatedAt: daysAgo(1), unseenRunId: 'u' })], [], view)[0]
+  const olderArtifact = {
+    ...buildInboxItems([row('older-artifact', { updatedAt: daysAgo(2) })], [], view)[0],
+    summary: artifact.summary
+  }
+  assert.deepEqual(ids(sortProjectChats([newerIdle, olderArtifact, midUnread], 'updated:desc')), [
+    'older-artifact',
+    'mid-unread',
+    'newer-idle'
+  ])
+
+  const tree = buildProjectGroups({
+    chats: [olderArtifact],
+    projectRows: [],
+    terminals: [],
+    finishedTerminals: [],
+    openTabFolders: [],
+    localSpacePath: null,
+    focusedFolderPath: null,
+    sort: 'updated:desc',
+    view: { isSpace: view.isSpace, isMachineConnected: view.isMachineConnected }
+  })
+  assert.equal(tree.all[0].attentionTone, 'waiting')
 })
 
 test('working-after-failure urgency is 0 and sorts below unread and failed chats', () => {

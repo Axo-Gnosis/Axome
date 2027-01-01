@@ -1,10 +1,11 @@
 import { isUnread, type InboxItem } from './items'
 
-type RowKind =
+export type RowKind =
   | 'offline'
   | 'done'
   | 'question'
   | 'review'
+  | 'artifact'
   | 'failed'
   | 'interrupted'
   | 'reply'
@@ -18,6 +19,10 @@ export interface RowDescription {
   kind: RowKind
   label: string
   detail: string | null
+}
+
+export function isWaitingRow(kind: RowKind): boolean {
+  return kind === 'question' || kind === 'review' || kind === 'artifact'
 }
 
 export function isDefaultBranch(branch: string | null | undefined): boolean {
@@ -35,6 +40,9 @@ export function describeRow(item: InboxItem): RowDescription {
     return { kind: 'question', label, detail: summary.waitingAgentText }
   }
   if (summary.pendingReviews) return { kind: 'review', label: 'Review', detail: summary.waitingAgentText }
+  if (summary.pendingArtifactApprovals > 0) {
+    return { kind: 'artifact', label: 'Approve publish', detail: summary.waitingAgentText ?? null }
+  }
 
   const unread = isUnread(item)
   if (!unread && summary.tone === 'working') {
@@ -78,6 +86,8 @@ export function statusText(item: InboxItem, { kind, label }: RowDescription): st
   const { summary } = item
   if (!item.offline && !item.done) {
     if (kind === 'question' && summary.pendingReviews) parts.push('Review')
+    if ((kind === 'question' || kind === 'review') && summary.pendingArtifactApprovals > 0)
+      parts.push('Approve publish')
     if (kind !== 'agents' && summary.activeChildren) parts.push(jobs(summary.activeChildren, 'subagent'))
     if (kind !== 'command' && summary.activeCommands) parts.push(jobs(summary.activeCommands, 'command'))
   }

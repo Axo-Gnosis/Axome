@@ -16,7 +16,14 @@ import type {
 import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 import type {
   ActiveWorkSnapshot,
+  ArtifactApproveInput,
+  ArtifactDetail,
+  ArtifactExpiry,
+  ArtifactSummary,
   Machine,
+  ShareHost,
+  ShareHostStatus,
+  ShareSettings,
   MachineStatus,
   MachineStatusEvent,
   Member,
@@ -403,6 +410,15 @@ export const backend = {
     },
     dismiss(folderPath: string, sessionId: string, callId: string): Promise<void> {
       return call<void>('chat_dismiss', { folderPath, sessionId, callId })
+    },
+    approveArtifact(folderPath: string, sessionId: string, callId: string, input: ArtifactApproveInput): Promise<void> {
+      return call<void>('chat_artifact_approve', { folderPath, sessionId, callId, input })
+    },
+    declineArtifact(folderPath: string, sessionId: string, callId: string, reason?: string | null): Promise<void> {
+      return call<void>('chat_artifact_decline', { folderPath, sessionId, callId, reason: reason ?? null })
+    },
+    setArtifactAutoApprove(folderPath: string, sessionId: string, artifactId: string, enabled: boolean): Promise<void> {
+      return call<void>('chat_artifact_set_auto_approve', { folderPath, sessionId, artifactId, enabled })
     },
     /** Runs a catalog command with its accepted JSON arguments. */
     runCommand(folderPath: string, sessionId: string, name: string, args: Record<string, unknown>): Promise<void> {
@@ -1073,6 +1089,9 @@ export const backend = {
     setPredict(settings: PredictSettings): Promise<PredictSettings> {
       return call('settings_set_predict', { settings })
     },
+    setSharing(settings: ShareSettings): Promise<ShareSettings> {
+      return call('settings_set_sharing', { settings })
+    },
     setAxo(patch: Record<string, unknown>, folderPath?: string): Promise<AxoSettings> {
       return callOnHost('settings_set_axo', folderPath, { patch })
     },
@@ -1248,6 +1267,79 @@ export const backend = {
     },
     stop(sessionId: string): Promise<void> {
       return getHostClient().stopLsp(sessionId)
+    }
+  },
+
+  share: {
+    onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
+      return getHostClient().subscribe<{ server: string | null }>('shares-changed', ({ server }) => handler(server))
+    },
+    hosts(machineHost?: string | null): Promise<ShareHost[]> {
+      return callOnMachine<ShareHost[]>('share_hosts_list', machineHost)
+    },
+    hostsStatus(machineHost?: string | null): Promise<ShareHostStatus[]> {
+      return callOnMachine<ShareHostStatus[]>('share_hosts_status', machineHost)
+    },
+    pairHost(link: string, name: string, shareWithFleet: boolean): Promise<ShareHost> {
+      return call<ShareHost>('share_host_pair', { link, name, shareWithFleet })
+    },
+    removeHost(id: string): Promise<void> {
+      return call<void>('share_host_remove', { id })
+    },
+    setDefaultHost(id: string): Promise<void> {
+      return call<void>('share_host_set_default', { id })
+    },
+    testHost(id: string): Promise<ShareHostStatus> {
+      return call<ShareHostStatus>('share_host_test', { id })
+    },
+    list(hostId?: string | null, machineHost?: string | null): Promise<ArtifactSummary[]> {
+      return callOnMachine<ArtifactSummary[]>('share_artifacts_list', machineHost, { hostId: hostId ?? null })
+    },
+    inspect(hostId: string, id: string, machineHost?: string | null): Promise<ArtifactDetail> {
+      return callOnMachine<ArtifactDetail>('share_artifact_inspect', machineHost, { hostId, id })
+    },
+    download(hostId: string, id: string, destination: string, machineHost?: string | null): Promise<string> {
+      return callOnMachine<string>('share_artifact_download', machineHost, { hostId, id, destination })
+    },
+    update(
+      hostId: string,
+      id: string,
+      patch: {
+        title?: string | null
+        newSlug?: string | null
+        expiry?: ArtifactExpiry | null
+        lockCspSelfContained?: boolean
+      },
+      machineHost?: string | null
+    ): Promise<ArtifactDetail> {
+      return callOnMachine<ArtifactDetail>('share_artifact_update', machineHost, {
+        hostId,
+        id,
+        title: patch.title ?? null,
+        newSlug: patch.newSlug ?? null,
+        expiry: patch.expiry ?? null,
+        lockCspSelfContained: patch.lockCspSelfContained ?? false
+      })
+    },
+    setPassword(
+      hostId: string,
+      id: string,
+      password: string | null,
+      machineHost?: string | null
+    ): Promise<ArtifactDetail> {
+      return callOnMachine<ArtifactDetail>('share_artifact_set_password', machineHost, { hostId, id, password })
+    },
+    rollback(hostId: string, id: string, version: number, machineHost?: string | null): Promise<ArtifactDetail> {
+      return callOnMachine<ArtifactDetail>('share_artifact_rollback', machineHost, { hostId, id, version })
+    },
+    dropVersion(hostId: string, id: string, version: number, machineHost?: string | null): Promise<ArtifactDetail> {
+      return callOnMachine<ArtifactDetail>('share_artifact_drop_version', machineHost, { hostId, id, version })
+    },
+    revoke(hostId: string, id: string, machineHost?: string | null): Promise<void> {
+      return callOnMachine<void>('share_artifact_revoke', machineHost, { hostId, id })
+    },
+    revokeAll(hostId: string, machineHost?: string | null): Promise<number> {
+      return callOnMachine<number>('share_artifact_revoke_all', machineHost, { hostId })
     }
   },
 

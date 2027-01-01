@@ -43,7 +43,7 @@ pub async fn write_frame<T: Serialize>(
 }
 
 /// Write one JSON frame with a caller-selected body limit.
-pub(crate) async fn write_frame_with_limit<T: Serialize>(
+pub async fn write_frame_with_limit<T: Serialize>(
     send: &mut (impl AsyncWrite + Unpin),
     value: &T,
     limit: usize,
@@ -194,6 +194,19 @@ pub async fn read_frame_with_limit<T: DeserializeOwned>(
         Frame::Json(value) => Ok(value),
         Frame::Raw(_) => Err(ClientError::Transport(
             "expected JSON frame, received raw frame".to_owned(),
+        )),
+    }
+}
+
+/// Read one raw binary frame with a caller-selected body limit, rejecting JSON frames.
+pub async fn read_raw_frame_with_limit(
+    recv: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Bytes, ClientError> {
+    match read_tagged_bytes(recv, limit).await? {
+        (RAW_TAG, body) => Ok(body),
+        _ => Err(ClientError::Transport(
+            "expected raw frame, received JSON frame".to_owned(),
         )),
     }
 }
@@ -362,5 +375,30 @@ mod tests {
                 .unwrap(),
             42
         );
+    }
+
+    #[tokio::test]
+    async fn raw_reader_accepts_raw_and_rejects_json_or_oversized() {
+        let mut send = Vec::new();
+        write_raw_frame_parts(&mut send, b"\0", b"xyz", 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_raw_frame_with_limit(&mut send.as_slice(), 4)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"\0xyz")
+        );
+        assert!(matches!(
+            read_raw_frame_with_limit(&mut send.as_slice(), 3).await,
+            Err(ClientError::Transport(_))
+        ));
+
+        let mut json_buf = Vec::new();
+        write_frame_with_limit(&mut json_buf, &42, 8).await.unwrap();
+        assert!(matches!(
+            read_raw_frame_with_limit(&mut json_buf.as_slice(), 8).await,
+            Err(ClientError::Transport(_))
+        ));
     }
 }

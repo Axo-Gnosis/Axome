@@ -131,6 +131,19 @@ test('remote results qualify only documented locations, including structured err
   for (const kind of ['not_found', 'io', 'invalid_argument'])
     assert.ok(!isFolderMissing(normalizeWireError({ kind, message: 'x' }, host)), kind)
   assert.ok(!isFolderMissing(normalizeWireError({ kind: 'host_unavailable', host, message: 'x' }, host)))
+  assert.deepEqual(normalizeWireError({ kind: 'share_slug_taken', slug: 'demo', message: 'taken' }, host), {
+    kind: 'shareSlugTaken',
+    slug: 'demo',
+    message: 'taken'
+  })
+  assert.deepEqual(
+    normalizeWireError({ kind: 'share_host_unavailable', host: 'share.example', message: 'down' }, host),
+    {
+      kind: 'shareHostUnavailable',
+      host: 'share.example',
+      message: 'down'
+    }
+  )
 })
 
 test('host events retain relative fields and filter remote machine changes', () => {
@@ -175,6 +188,13 @@ test('host events retain relative fields and filter remote machine changes', () 
     dispatchHostEvent(source, { kind: 'machines_changed', payload: null }, emit)
   }
   assert.deepEqual(received.splice(0), [['machines-changed', null]])
+  for (const source of [host, null]) {
+    dispatchHostEvent(source, { kind: 'shares_changed', payload: null }, emit)
+  }
+  assert.deepEqual(received.splice(0), [
+    ['shares-changed', { server: host }],
+    ['shares-changed', { server: null }]
+  ])
   dispatchHostEvent(host, { kind: 'from_a_newer_peer', payload: null }, emit)
   assert.deepEqual(received, [])
 })

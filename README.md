@@ -300,13 +300,13 @@ The Axo chat composer works like a chat app's:
 - **Predictive text:** as you type, ghost text suggests the rest of the word, learned from the prompts you send (typed text only, never pastes or files). Global settings, `predict` section: `enabled` (on by default), `model` adds a small language model (a 145 MB download, runs on the CPU) for better completions and next-word suggestions, and `nextWords` (0–2, default 1) sets how many words it may suggest past the current one. What it learns stays on this machine in `~/.local/share/axome/predict`; models live under `~/.local/share/axome/models`.
 - **Fork:** start a new chat from a user message or a completed reply, even while the original chat runs or compacts. The original keeps going. Edit and branch switching wait until the chat is idle.
 - **Chips everywhere:** chips look the same in replayed, reopened, and forked chats.
-- **Links:** session links (`local://`, `artifact://`, `skill://`, `memory://`, `doc://`, `note://`) open from that chat's own session, even when the chat isn't loaded. Session URLs written bare in a reply and paths in backticks, such as `` `src/app.ts:42` ``, are clickable too. `http://localhost` / `127.0.0.1` / `[::1]` links in replies and `browser` tool block links open directly in Axome's built-in Browser tab.
+- **Links:** session links (`local://`, `out://`, `artifact://`, `skill://`, `memory://`, `doc://`, `note://`) open from that chat's own session, even when the chat isn't loaded (`artifact://<id>` opens **Settings → Sharing** directly on that artifact's detail view; `artifact://<id>/<path>` opens that cached file read-only). Session URLs written bare in a reply and paths in backticks, such as `` `src/app.ts:42` ``, are clickable too. `http://localhost` / `127.0.0.1` / `[::1]` links in replies and `browser` tool block links open directly in Axome's built-in Browser tab.
 - **Keys:** a chip sits in the text like one character: the caret steps over it, `Backspace` deletes an attachment chip whole (file and paste chips open for editing, above), and it selects, copies, and pastes with the text around it. `Esc` closes a list first, then stops the run.
 
 Each window keeps up to eight chat views attached. Older views detach without stopping work. Switching away from a cached chat keeps its reading position, expanded tool diffs and nested calls, and each code block’s wrap and preview settings. If you left the chat at the bottom, returning follows new output; if you scrolled up to read, returning keeps your place. The workspace, not each chat, remembers which right-rail panel you selected. The rail offers these panels for the current chat:
 
 - **Agent Board & Subagents:** the persistent **AgentBar** above the composer tracks solo subagents and team groups (disappearing when none exist) and opens any child transcript as a side-chat tab (**AgentChatSurface**) in the right split pane, keeping children out of the left sidebar. The right-sidebar **Agent Board** is anchored to the root chat with an active-agent strip, feed filters, a chronological session-wide coordination feed backed by `coordination.jsonl` (read-only on Done and missing-folder chats without reopening closed roots), and a composer using `!` target mentions to address active agents or teams.
-- **Background Jobs:** streams live output (capped at a 128 KB tail with an **Open Full Output** `artifact://` link and **Stop** control while running) and reads the saved artifact after reopen, with stderr shown in red and a note when capture was incomplete. Foreground `bash` calls also offer a **Background** button while running; if you stop a turn while a background job is running or its result is waiting, a banner above the composer says so and offers **Resume**.
+- **Background Jobs:** streams live output (capped at a 128 KB tail with an **Open Full Output** `out://` link and **Stop** control while running) and reads the saved output after reopen, with stderr shown in red and a note when capture was incomplete. Foreground `bash` calls also offer a **Background** button while running; if you stop a turn while a background job is running or its result is waiting, a banner above the composer says so and offers **Resume**.
 - **Toolbox:** **Tools** occupies the upper pane; drag the horizontal divider to resize it against the lower definitions pane, like the Git sidebar. Tools show direct, promoted and deferred exposure, current-mode restrictions, and parameters without promoting deferred tools. The lower pane switches between **Skills**, **Agents**, **Modes** and **Keywords**, with a **Diagnostics** tab when definitions failed to load. Its header follows the selected catalog. Entries show their details (model, tool limits, read-only `bash`, write scope, reviewed results, team members, `/command`-only skills, …) and open their definition file.
 - **Plan:** appears while a plan mode is selected or a plan review is pending. It stays visible while its panel is open. It renders the `local://` draft live as the agent writes it, and **Edit** opens the draft in an ordinary editor tab; what you save there is what gets kept. See **Plan and research modes** below.
 - **Session:** the chat's icon and title, status, start time, persona, mode and model sit above the context and usage divisions. Under **Context**, one usage meter shows how full the model's context is and when automatic compaction starts. Fixed, bounded **Context** and **Usage** divisions share the native sidebar header styling. **Conversation**, **Instructions**, and **Tools** are compact graph rows, ordered by estimated token size; click to expand into additional aligned rows for prompt sections, loaded instruction files, or declared tool definitions. Right-aligned **?** controls explain the context estimates and session usage. **Usage** always shows cumulative tokens and cost, including subagents, separately from the current window; **Root** and **Subagents** are evenly spaced subtotals whose labels align with **Cost**. The shortened session ID at the right of the Session header copies the full ID when clicked. Use `/compact` to compact manually.
@@ -519,7 +519,7 @@ This **direct link** grants access in one direction, regardless of whether traff
 
 Use **Rename** for a different name, not another direct entry for the same ID. **Re-pair** can replace the machine under that name; check the new ID first. If you give the same ID two names in `settings.jsonc`, correct the conflict there. A direct pairing takes precedence over a shared entry for the same ID. Different machines can end up with the same name after sync. Pick by the displayed ID suffix or use the **full ID** in `axome://<id>/…`; ambiguous typed names are rejected.
 
-Links start with `axome-pair://<id>/<token>`. The optional query contains a bare `join` flag for shared lists, repeated `a=` hints (percent-encoded `host:port`, e.g. `a=workstation%3A7420`) and, for join links only, repeated `r=` entries (relay JSON encoded as unpadded base64url). Pairing fails immediately if there are no usable address hints and no relays.
+Links start with `axome-pair://<id>/<token>`. The optional query contains a bare `join` flag for shared lists, repeated `a=` hints (percent-encoded `host:port`, e.g. `a=workstation%3A7420`) and, for join and share links, repeated `r=` entries (relay JSON encoded as unpadded base64url). Pairing fails immediately if there are no usable address hints and no relays.
 
 Direct outgoing connections live in the global `settings.jsonc`, keyed by name. Use `"addresses": []` if both machines share a relay and you have no direct hints:
 
@@ -632,6 +632,85 @@ A remote chat uses its host’s providers, roles, definitions, tools, memory and
 - **Share selected files** by symlink or network path, not the whole Axome directory. Point `memory.banks.<name>.path` at shared Markdown notes; each machine keeps its own index. Avoid editing the same note concurrently. Definitions under `~/.config/axome/axo/` (agents, modes, skills, keywords, prompts and `AGENTS.md`) and extension sources can be shared for reading. Changes from another machine may need a new chat or reload.
 - **Prefer local copies of `settings.jsonc` and `models.jsonc`.** Symlinks work, but file watchers can miss remote edits and simultaneous saves can overwrite each other. Settings also contain device preferences.
 - **Keep private per machine:** data and cache directories, SQLite databases, chat journals, credentials, installed extensions and their data, service discovery files, and all pairing keys and identities (including the machine key `server.pem` in the config directory and the local client key `local-client.pem` in the data directory). Network filesystem locks aren’t a safe way to share live state.
+
+### Sharing artifacts (`axome-share`)
+
+Agents can publish interactive HTML mockups (including `<meta name="axome-kit">` and `<meta name="axome-theme">` pages, baked with your dark and light theme tokens at publish time), static web apps, JS/CSS/WASM bundles, SVGs, and assets to real `https://<slug>.<baseDomain>` links through **`axome-share`**, a lightweight standalone Rust daemon with no dependency on `axome-core` or `axo`.
+
+Each artifact gets its own subdomain origin, strict default Content Security Policy (`connect-src 'none'`, `form-action 'none'`) plus `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow, noarchive` headers, BLAKE3-deduplicated immutable versions with configurable retention (`0` for overwrite-only, last `N`, or unlimited), atomic in-place updates and rollback, and optional server-side Argon2id password protection with host-only `HttpOnly` unlock cookies. Bare requests to `<baseDomain>` return `404`.
+
+#### Running `axome-share`
+
+Run `axome-share` on a VPS (or any host behind a wildcard TLS reverse proxy) with a `share.jsonc` config in `~/.config/axome-share/share.jsonc`:
+
+```jsonc
+{
+  "baseDomain": "share.example.com",
+  "httpListen": "127.0.0.1:7425",
+  "listen": "0.0.0.0:7424",
+  "relays": [{ "url": "https://relay.example.com" }],
+  "trustedProxies": ["127.0.0.1/8", "::1/128"],
+  "limits": {
+    "maxArtifactBytes": 26214400,
+    "maxFilesPerArtifact": 500,
+    "maxTotalBytes": 1073741824,
+    "maxVersionsPerArtifact": 10,
+    "allowNeverExpire": true,
+    "unlockAttemptsPerMinute": 10
+  }
+}
+```
+
+Start it with `axome-share serve`, then generate a single-use 10-minute pairing link:
+
+```sh
+axome-share pair --host share.example.com
+# Prints: axome-pair://<id>/<token>?share&u=share.example.com&a=...&r=...
+```
+
+Other CLI commands: `axome-share id [FILE]`, `axome-share keygen <FILE>`, `axome-share list`, `axome-share revoke <ID>`, and `axome-share gc`.
+
+On NixOS, import the flake's `nixosModules.axome-share` (or run `packages.<system>.axome-share`); the module runs under a dedicated static system user (`services.axome-share.user`, default `axome-share`) with runtime state in `/var/lib/axome-share`:
+
+```nix
+services.axome-share = {
+  enable = true;
+  baseDomain = "share.example.com";
+  httpListen = "127.0.0.1:7425";
+  listen = "0.0.0.0:7424";
+  openFirewall = true; # opens UDP for iroh
+  trustedProxies = [ "127.0.0.1/8" "::1/128" ];
+  relays = [{ url = "https://relay.example.com"; }];
+  limits.maxVersionsPerArtifact = 10;
+};
+```
+
+#### Wildcard reverse proxy (Pangolin or Caddy)
+
+Point `*.share.example.com` at your reverse proxy with a DNS-01 wildcard TLS certificate so individual artifact slugs are never leaked to Certificate Transparency logs, and forward all traffic to `httpListen` (`127.0.0.1:7425`) preserving the original `Host` header:
+
+- **Pangolin (1.18+):** create a **Wildcard Resource** for `*.share.example.com` targeting `http://127.0.0.1:7425` (or your Newt tunnel target). Make sure Pangolin preserves the `Host` header and add Pangolin's proxy subnet to `trustedProxies` in `share.jsonc` so `X-Forwarded-Proto` and `X-Forwarded-For` are honored for `Secure` cookies and unlock rate-limiting.
+- **Caddy:**
+  ```caddyfile
+  *.share.example.com {
+      tls {
+          dns <your-dns-provider> <token>
+      }
+      reverse_proxy 127.0.0.1:7425
+  }
+  ```
+
+#### Pairing and coordinator sync
+
+Paste the `axome-pair://...?share&u=...` link into **Settings → Sharing** (or click it to open **Settings → Sharing** via deep link). On a coordinator machine, tick **Share with fleet (coordinator)** to advertise the share host to your fleet: `axome-share` mirrors authorized publisher IDs from the coordinator over a strict one-way read-only permission (`SharePublishersSync` + `MachinesChanged` events only). `axome-share` is never added to `members.json` and cannot access chats, files, or terminals on any machine.
+
+#### Publishing, referencing, and managing artifacts
+
+- **Agent workflow:** when at least one share host is configured, sessions register the read-only `artifact://` scheme (`read("artifact://")`, `read("artifact://<id>")`, `read("artifact://<id>/<path>")`) and the deferred `artifact` tool (`pull` into `local://artifacts/<id>/`, `publish` from `local://` or workspace files) on the root chat; spawned subagents inherit `artifact://` and `artifact` (`pull`), while `ArtifactPolicy` blocks subagent `publish` so subagents draft files in `local://` for the root chat to publish.
+- **Approval & auto-approve:** unless `secretPolicy` is set to `"hardBlock"` and secrets are detected (which fails the publish immediately without prompting), every publish pauses on an inline **ArtifactCard** showing the file manifest, secret/path audit status, local preview, optional custom slug, expiry, and password. Check **Auto-approve safe updates in this chat** to skip prompting on subsequent safe versions; secret findings, relaxed CSP, or files outside `local://` always pause for approval. In `axome-cli --print`, pending publishes fail closed and decline immediately.
+- **Referencing in chat (`@@`):** type `@@` in the composer (strictly separate from `@` files) to attach a live `artifact://<id>` chip, paste a live share URL from a paired host, or click **Attach to Chat** from the artifact's detail view. Clicking an `artifact://<id>` chip or link opens **Settings → Sharing** on that artifact; `artifact://<id>/<path>` opens that file read-only in a tab.
+- **Managing live shares:** the left sidebar footer shows the **Shares** applet whenever hosts or live artifacts exist for quick copy/revoke, and **Settings → Sharing** (also in the Command Palette as **Shared Artifacts**) lists all live artifacts above your hosts and defaults. Click any artifact row to open its inner detail view (`Sharing / <Title>`) to inspect files, roll back or drop versions, rename slugs, set/change/remove passwords, change expiry, lock relaxed CSP back to self-contained, download bundles, or revoke.
+- **Publish defaults:** configure `defaultExpiry`, `scrubLocalPaths`, `secretPolicy` (`"warnConfirm"` or `"hardBlock"`), and `allowAutoApprove` in **Settings → Sharing** (stored under global `sharing` in `~/.config/axome/settings.jsonc`; repo `.axome/settings.jsonc` cannot override `sharing`).
 
 ## Worth knowing
 

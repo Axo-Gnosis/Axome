@@ -7,6 +7,7 @@ import {
   FilePlusCornerIcon,
   FolderOpenIcon,
   Globe02Icon,
+  Layers01Icon,
   Link01Icon,
   MessageSquareIcon,
   PackageIcon,
@@ -24,6 +25,7 @@ import { memoryNote } from '$lib/features/memory/notes'
 import { parseMemorySearch } from './memoryOutput'
 import { parseNoteComment } from './noteOutput'
 import { parseAskBlocks } from '../ask/askDocument'
+import { isArtifactPublishArgs, parsePublishResult } from '../artifact/artifactCall'
 import { formatCommandExit, parseBashDetails } from './bashOutput'
 import { codeLineCount, firstNonBlankLine, parseCodemodeData } from './codemodePayload'
 import { readArgPath, readOutput, readPath, readSelector, renderRanges } from './readOutput'
@@ -68,7 +70,8 @@ const tools: Record<string, { verbs: [done: string, running: string]; icon: Icon
   browser: { verbs: ['Browsed', 'Browsing'], icon: Globe02Icon },
   memory_search: { verbs: ['Searched memory', 'Searching memory'], icon: BrainIcon },
   ask: { verbs: ['Asked', 'Asking'], icon: MessageSquareIcon },
-  note: { verbs: ['Commented on', 'Commenting on'], icon: NoteIcon }
+  note: { verbs: ['Commented on', 'Commenting on'], icon: NoteIcon },
+  artifact: { verbs: ['Pulled', 'Pulling'], icon: Layers01Icon, noun: 'artifact' }
 }
 
 export function toolIcon(name: string): IconData {
@@ -316,6 +319,29 @@ export function toolHeader(
       const parsed = parseNoteComment(call)
       summary = parsed?.title ?? 'note'
       if (parsed?.closed) verbOverride = 'Closed'
+      break
+    }
+    case 'artifact': {
+      const action = typeof args.action === 'string' ? args.action : ''
+      if (action === 'pull') {
+        verbOverride = active ? 'Pulling' : 'Pulled'
+        summary = typeof args.id === 'string' ? args.id : 'artifact'
+        if (typeof args.host === 'string' && args.host) detail = args.host
+      } else if (isArtifactPublishArgs(args)) {
+        const parsed = parsePublishResult(call.details)
+        summary = parsed?.title || (typeof args.title === 'string' && args.title ? args.title : 'artifact')
+        if (parsed?.status === 'declined') {
+          verbOverride = 'Declined'
+        } else {
+          verbOverride = active ? 'Publishing' : 'Published'
+          if (parsed?.version !== null && parsed?.version !== undefined) {
+            detail = `v${parsed.version}`
+          }
+        }
+      } else {
+        verbOverride = active ? 'Calling' : 'Called'
+        summary = 'artifact'
+      }
       break
     }
     default:

@@ -4,12 +4,37 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC
 use std::{fmt, net::Ipv6Addr, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairKind {
+    Direct,
+    Join {
+        relays: Vec<SharedRelay>,
+    },
+    Share {
+        base_domain: String,
+        relays: Vec<SharedRelay>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairLink {
     pub id: String,
     pub token: String,
-    pub join: bool,
+    pub kind: PairKind,
     pub addresses: Vec<String>,
-    pub relays: Vec<SharedRelay>,
+}
+
+pub fn valid_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 pub fn valid_address(address: &str) -> bool {
@@ -32,23 +57,33 @@ pub fn valid_address(address: &str) -> bool {
 
 impl fmt::Display for PairLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const ESCAPE: &percent_encoding::AsciiSet =
+            &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
         write!(f, "axome-pair://{}/{}", self.id, self.token)?;
         let mut sep = '?';
-        if self.join {
-            write!(f, "?join")?;
-            sep = '&';
-        }
+        let relays: &[SharedRelay] = match &self.kind {
+            PairKind::Direct => &[],
+            PairKind::Join { relays } => {
+                write!(f, "?join")?;
+                sep = '&';
+                relays
+            }
+            PairKind::Share {
+                base_domain,
+                relays,
+            } => {
+                write!(f, "?share&u={}", utf8_percent_encode(base_domain, ESCAPE))?;
+                sep = '&';
+                relays
+            }
+        };
         for address in &self.addresses {
-            const ESCAPE: &percent_encoding::AsciiSet =
-                &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
             write!(f, "{sep}a={}", utf8_percent_encode(address, ESCAPE))?;
             sep = '&';
         }
-        if self.join {
-            for relay in &self.relays {
-                let json = serde_json::to_vec(relay).map_err(|_| fmt::Error)?;
-                write!(f, "&r={}", URL_SAFE_NO_PAD.encode(json))?;
-            }
+        for relay in relays {
+            let json = serde_json::to_vec(relay).map_err(|_| fmt::Error)?;
+            write!(f, "&r={}", URL_SAFE_NO_PAD.encode(json))?;
         }
         Ok(())
     }
@@ -80,16 +115,24 @@ impl FromStr for PairLink {
         {
             return Err("invalid token segment".into());
         }
-        let mut link = Self {
-            id: id.into(),
-            token: token.into(),
-            join: false,
-            addresses: Vec::new(),
-            relays: Vec::new(),
-        };
+        let mut join = false;
+        let mut share = false;
+        let mut base_domain: Option<String> = None;
+        let mut addresses = Vec::new();
+        let mut relays = Vec::new();
         for param in query.split('&').filter(|_| !query.is_empty()) {
             if param == "join" {
-                link.join = true;
+                join = true;
+            } else if param == "share" {
+                share = true;
+            } else if let Some(encoded) = param.strip_prefix("u=") {
+                if base_domain.is_some() {
+                    return Err("duplicate base domain parameter".into());
+                }
+                let domain = percent_decode_str(encoded)
+                    .decode_utf8()
+                    .map_err(|_| "invalid base domain encoding")?;
+                base_domain = Some(domain.into_owned());
             } else if let Some(encoded) = param.strip_prefix("a=") {
                 let address = percent_decode_str(encoded)
                     .decode_utf8()
@@ -97,21 +140,46 @@ impl FromStr for PairLink {
                 if !valid_address(&address) {
                     return Err("invalid address: expected host:port".into());
                 }
-                link.addresses.push(address.into_owned());
+                addresses.push(address.into_owned());
             } else if let Some(encoded) = param.strip_prefix("r=") {
                 let json = URL_SAFE_NO_PAD
                     .decode(encoded)
                     .map_err(|_| "invalid relay encoding")?;
-                link.relays
-                    .push(serde_json::from_slice(&json).map_err(|_| "invalid relay JSON")?);
+                relays.push(serde_json::from_slice(&json).map_err(|_| "invalid relay JSON")?);
             } else {
                 return Err("unknown pairing parameter".into());
             }
         }
-        if !link.join && !link.relays.is_empty() {
-            return Err("relay requires join".into());
+        if join && share {
+            return Err("cannot combine join and share".into());
         }
-        Ok(link)
+        if !share && base_domain.is_some() {
+            return Err("base domain requires share".into());
+        }
+        let kind = if join {
+            PairKind::Join { relays }
+        } else if share {
+            let base_domain = match base_domain {
+                Some(domain) if valid_domain(&domain) => domain,
+                Some(_) => return Err("invalid base domain".into()),
+                None => return Err("share requires base domain".into()),
+            };
+            PairKind::Share {
+                base_domain,
+                relays,
+            }
+        } else {
+            if !relays.is_empty() {
+                return Err("relay requires join or share".into());
+            }
+            PairKind::Direct
+        };
+        Ok(Self {
+            id: id.into(),
+            token: token.into(),
+            kind,
+            addresses,
+        })
     }
 }
 
@@ -130,17 +198,29 @@ mod tests {
             format!("{plain}?a=my.host%3A7420&a=%5B2001%3Adb8%3A%3A10%5D%3A1")
         );
         assert_eq!(link.to_string().parse::<PairLink>().unwrap(), link);
-        link.join = true;
-        link.relays.push(SharedRelay {
+        let relay = SharedRelay {
             url: "https://relay".into(),
             token: Some("secret".into()),
             pin: None,
             quic_port: Some(7842),
-        });
+        };
+        link.kind = PairKind::Join {
+            relays: vec![relay.clone()],
+        };
         assert!(link.to_string().starts_with(&format!("{plain}?join&a=")));
         assert_eq!(link.to_string().parse::<PairLink>().unwrap(), link);
-        link.join = false;
+
+        link.kind = PairKind::Direct;
         assert!(!link.to_string().contains("&r="));
+
+        link.kind = PairKind::Share {
+            base_domain: "share.example.com".into(),
+            relays: vec![relay],
+        };
+        let encoded = link.to_string();
+        assert!(encoded.starts_with(&format!("{plain}?share&u=share.example.com&a=")));
+        assert!(encoded.contains("&r="));
+        assert_eq!(encoded.parse::<PairLink>().unwrap(), link);
     }
 
     #[test]
@@ -158,9 +238,19 @@ mod tests {
             (format!("{plain}?a=[fe80::1]:7420"), "address"),
             (format!("{plain}?r={relay}"), "relay"),
             (format!("{plain}?join&r=!"), "relay"),
+            (format!("{plain}?join&share&u=share.example.com"), "combine"),
+            (format!("{plain}?u=share.example.com"), "share"),
+            (format!("{plain}?share"), "base domain"),
+            (format!("{plain}?share&u="), "base domain"),
+            (format!("{plain}?share&u=https%3A%2F%2Fbad"), "base domain"),
+            (format!("{plain}?share&u=-bad.example"), "base domain"),
+            (format!("{plain}?share&u=share.example:7425"), "base domain"),
             (format!("{plain}?extra"), "parameter"),
         ] {
-            assert!(value.parse::<PairLink>().unwrap_err().contains(part));
+            assert!(
+                value.parse::<PairLink>().unwrap_err().contains(part),
+                "expected '{part}' error for {value}"
+            );
         }
     }
 }

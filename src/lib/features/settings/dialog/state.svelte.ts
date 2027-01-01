@@ -26,10 +26,36 @@ export type ProviderDetailTarget = {
   initialQuery?: string
 }
 
+export type ArtifactDetailTarget = {
+  hostId: string
+  id: string
+  title: string
+  machineHost?: string | null
+}
+
 let extensionContext = $state.raw<{ host: string | null; projectFolder: string | null } | null>(null)
 let extensionDetail = $state.raw<ExtensionDetailTarget | null>(null)
 let providerDetail = $state.raw<ProviderDetailTarget | null>(null)
+let artifactDetail = $state.raw<ArtifactDetailTarget | null>(null)
 let scrollToProject = $state(false)
+
+export function getArtifactDetail(): ArtifactDetailTarget | null {
+  return artifactDetail
+}
+
+export function setArtifactDetail(detail: ArtifactDetailTarget | null): void {
+  artifactDetail = detail
+}
+
+export function closeArtifactDetail(): void {
+  artifactDetail = null
+}
+
+export function openArtifactSettings(target: ArtifactDetailTarget, folderPath: string | null): void {
+  setSettingsPage('sharing')
+  artifactDetail = target
+  openSettings(folderPath)
+}
 
 export function getProviderDetail(): ProviderDetailTarget | null {
   return providerDetail
@@ -100,6 +126,7 @@ export function openSettingsPageFor(page: string, folderPath: string | null): vo
   extensionContext = null
   extensionDetail = null
   providerDetail = null
+  artifactDetail = null
   scrollToProject = false
   settingsPage = page
   openingFolder = folderPath
@@ -123,6 +150,7 @@ export function setSettingsPage(page: string): void {
     if (page !== 'providers') extensionContext = null
   }
   if (page !== 'providers') providerDetail = null
+  if (page !== 'sharing') artifactDetail = null
   settingsPage = page
 }
 
@@ -142,6 +170,7 @@ export function closeSettings(): void {
   extensionContext = null
   extensionDetail = null
   providerDetail = null
+  artifactDetail = null
   scrollToProject = false
   openingFolder = null
   settingsOpen = false

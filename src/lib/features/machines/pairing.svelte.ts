@@ -51,6 +51,20 @@ function parseRelay(encoded: string): { url: string } | null {
   return { url: relay.url }
 }
 
+function validDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false
+  return domain
+    .split('.')
+    .every(
+      (label) =>
+        label.length >= 1 &&
+        label.length <= 63 &&
+        !label.startsWith('-') &&
+        !label.endsWith('-') &&
+        /^[A-Za-z0-9-]+$/.test(label)
+    )
+}
+
 /** Preview only. The backend validates the original link before connecting. */
 export function parsePairLink(link: string) {
   const match = /^axome-pair:\/\/([a-f0-9]{64})\/[A-Za-z0-9_-]+(?:\?([^#]+))?$/.exec(link)
@@ -59,11 +73,18 @@ export function parsePairLink(link: string) {
   const addresses: string[] = []
   const relays: { url: string }[] = []
   let join = false
+  let share = false
+  let baseDomain: string | null = null
   let name = 'machine'
   try {
     for (const parameter of query?.split('&') ?? []) {
       if (parameter === 'join' && !join) {
         join = true
+      } else if (parameter === 'share' && !share) {
+        share = true
+      } else if (parameter.startsWith('u=')) {
+        if (baseDomain !== null) return null
+        baseDomain = decodeURIComponent(parameter.slice(2))
       } else if (parameter.startsWith('a=')) {
         const address = decodeURIComponent(parameter.slice(2))
         const host = addressHost(address)
@@ -79,8 +100,11 @@ export function parsePairLink(link: string) {
   } catch {
     return null
   }
-  if (relays.length && !join) return null
-  return { join, id, addresses, relays, name }
+  if (join && share) return null
+  if (!share && baseDomain !== null) return null
+  if (share && (baseDomain === null || !validDomain(baseDomain))) return null
+  if (relays.length && !(join || share)) return null
+  return { join, share, baseDomain, id, addresses, relays, name }
 }
 
 export function pairCommand(address: string): string | null {

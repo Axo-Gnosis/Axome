@@ -1,6 +1,7 @@
 import type { ChatDeliverable, ChatStepItem, ChatStepStatus } from '$lib/types/backend'
 import { formatCount } from '../../format'
 import { jobKind, resolveJob, type TranscriptJob } from '../../jobs'
+import { isArtifactPublishArgs } from '../artifact/artifactCall'
 import { parseBashDetails } from '../tool/bashOutput'
 import { blockedToolResult } from '../tool/payload'
 import { isReceiptTool, killReceipt, waitReceipt } from '../tool/receipt'
@@ -40,17 +41,18 @@ export type TranscriptStep = GroupedStep | JobStep
 
 export const REDACTED_THINKING = 'Thinking is redacted.'
 
-// Ask documents, note comments and policy blocks stay visible at their original transcript position.
+// Ask documents, note comments, artifact publishes and policy blocks stay visible at their original transcript position.
 function standaloneTool(call: ToolStep): boolean {
-  return call.name === 'ask' || call.name === 'note' || blockedToolResult(call.result) !== null
+  return (
+    call.name === 'ask' ||
+    call.name === 'note' ||
+    (call.name === 'artifact' && isArtifactPublishArgs(call.arguments)) ||
+    blockedToolResult(call.result) !== null
+  )
 }
 
 function maintenance(step: Step | undefined): step is MaintenanceStep {
-  return (
-    step?.kind === 'compaction' ||
-    step?.kind === 'contextMoved' ||
-    step?.kind === 'backendChange'
-  )
+  return step?.kind === 'compaction' || step?.kind === 'contextMoved' || step?.kind === 'backendChange'
 }
 
 function pairMaintenance(steps: MaintenanceStep[]): BandItem[] {
@@ -372,9 +374,7 @@ export function turnSections(segments: TranscriptSegment[], running: boolean): T
   }
 
   const isSectionBreak = (segment: TranscriptSegment): boolean =>
-    segment.kind === 'text' ||
-    segment.kind === 'tool' ||
-    (segment.kind === 'receipt' && segment.call.name === 'yield')
+    segment.kind === 'text' || segment.kind === 'tool' || (segment.kind === 'receipt' && segment.call.name === 'yield')
 
   for (let i = 0; i < segments.length; i++) {
     if (!isSectionBreak(segments[i])) continue

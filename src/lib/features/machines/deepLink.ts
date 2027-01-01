@@ -1,5 +1,6 @@
 import { requireNative } from '$lib/platform'
 import { notify } from '$lib/features/notifications/state.svelte'
+import { openSharePairLink } from '$lib/features/sharing/actions'
 import { openPairLink } from './actions'
 import { parsePairLink } from './pairing.svelte'
 
@@ -28,8 +29,10 @@ export function initDeepLinks(): () => void {
         wake = false
         const links = await requireNative().deepLinks.take()
         for (const link of links) {
-          if (parsePairLink(link)) openPairLink(link)
-          else notify.error('Invalid pairing link', 'Request a fresh link from axome-server pair.')
+          const parsed = parsePairLink(link)
+          if (!parsed) notify.error('Invalid pairing link', 'Request a fresh link from axome-server pair.')
+          else if (parsed.share) openSharePairLink(link)
+          else openPairLink(link)
         }
       }
     } catch {

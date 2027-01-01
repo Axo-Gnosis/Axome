@@ -96,6 +96,7 @@ fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::FileDeleted(path) => Some(HostEventWire::FileDeleted(
             path.to_string_lossy().into_owned(),
         )),
+        HostEvent::SharesChanged => Some(HostEventWire::SharesChanged(())),
     }
 }
 
@@ -230,12 +231,23 @@ async fn send_events(
 }
 
 async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
+    if session.lock().await.is_share_host() {
+        return matches!(
+            frame,
+            EventFrame::Resync
+                | EventFrame::Host {
+                    host: None,
+                    event: HostEventWire::MachinesChanged(())
+                }
+        );
+    }
     // Remote events were already filtered by the upstream session's claims.
     let EventFrame::Host { host: None, event } = frame else {
         return true;
     };
     let folder = match event {
         HostEventWire::MachinesChanged(())
+        | HostEventWire::SharesChanged(())
         | HostEventWire::ServiceConfigChanged(())
         | HostEventWire::ChatsChanged(())
         | HostEventWire::ProjectsChanged(())

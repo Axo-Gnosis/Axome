@@ -742,6 +742,7 @@ impl App<'_> {
                             Ok(axome_protocol::chat::ChatLinkTarget::File {
                                 path,
                                 is_dir: false,
+                                ..
                             }) => tokio::task::spawn_blocking(move || {
                                 prepare_image_file(Path::new(&path))
                             })

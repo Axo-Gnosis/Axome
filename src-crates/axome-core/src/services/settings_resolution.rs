@@ -383,6 +383,7 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/memory/enabled",
     "/memory/semantic",
     "/predict",
+    "/sharing",
 ];
 
 fn is_global_only_pointer(pointer: &str) -> bool {
@@ -845,7 +846,8 @@ mod tests {
                             "id": "11".repeat(32),
                             "addresses": ["folder.example:7420"]
                         }
-                    }
+                    },
+                    "sharing": { "secretPolicy": "hardBlock" }
                 }),
             )),
         );

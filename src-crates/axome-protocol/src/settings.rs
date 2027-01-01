@@ -1,4 +1,4 @@
-use crate::axo_settings::AxoSettings;
+use crate::{axo_settings::AxoSettings, share::ArtifactExpiry};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -433,6 +433,36 @@ impl Default for PredictSettings {
     }
 }
 
+/// How secret-scan findings affect artifact publishing.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretPolicy {
+    #[default]
+    WarnConfirm,
+    HardBlock,
+}
+
+/// Global defaults for publishing artifacts via `axome-share`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ShareSettings {
+    pub default_expiry: ArtifactExpiry,
+    pub scrub_local_paths: bool,
+    pub secret_policy: SecretPolicy,
+    pub allow_auto_approve: bool,
+}
+
+impl Default for ShareSettings {
+    fn default() -> Self {
+        Self {
+            default_expiry: ArtifactExpiry::Days30,
+            scrub_local_paths: true,
+            secret_policy: SecretPolicy::WarnConfirm,
+            allow_auto_approve: true,
+        }
+    }
+}
+
 /// # Axome settings
 ///
 /// Folder settings can override executable paths and args for LSP servers. Only trust settings from repositories you trust.
@@ -451,6 +481,7 @@ pub struct EffectiveSettings {
     pub shell: ShellSettings,
     pub lsp: LspSettings,
     pub machines: BTreeMap<String, MachineSettings>,
+    pub sharing: ShareSettings,
 }
 
 impl EffectiveSettings {
@@ -539,6 +570,7 @@ pub struct SettingsPayload {
     pub formatting: FormattingSettings,
     pub lsp: LspSettings,
     pub shell: ShellSettings,
+    pub sharing: ShareSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +640,7 @@ mod tests {
             formatting: settings.formatting,
             lsp: settings.lsp,
             shell: settings.shell,
+            sharing: settings.sharing,
         };
 
         let value = serde_json::to_value(&payload).unwrap();

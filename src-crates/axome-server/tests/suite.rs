@@ -7,6 +7,7 @@ mod lsp;
 mod relays;
 mod route;
 mod service;
+mod share;
 mod support;
 mod terminals;
 mod web_transport;

@@ -465,7 +465,7 @@ pub enum ChatEntryBody {
         /// `None` for checkpoints written before axo recorded why they ran.
         reason: Option<ChatCompactionReason>,
     },
-    /// Blocks moved out of context into recoverable `artifact://` files (`/shake`, clearing).
+    /// Blocks moved out of context into recoverable `out://` files (`/shake`, clearing).
     ContextMoved {
         blocks: u32,
     },
@@ -714,14 +714,14 @@ pub struct ChatChildMeta {
 pub enum ChatJobKind {
     Command {
         command: String,
-        artifact: u64,
+        output: u64,
         promotion: Option<ChatPromotion>,
         ended_at: Option<i64>,
         exit: Option<ChatCommandExit>,
     },
     Script {
         label: String,
-        artifact: u64,
+        output: u64,
         promotion: Option<ChatPromotion>,
         ended_at: Option<i64>,
         exit: Option<ChatCommandExit>,
@@ -798,6 +798,8 @@ pub struct ChatLiveSummary {
     /// Total fields across pending ask documents. None means no pending ask.
     pub pending_questions: Option<u32>,
     pub pending_reviews: u32,
+    #[serde(default)]
+    pub pending_artifact_approvals: u32,
     /// Committed assistant prose for the pending ask or review, if available.
     pub waiting_agent_text: Option<String>,
     pub active_commands: u32,
@@ -912,6 +914,9 @@ pub struct ChatLive {
     pub jobs: Vec<ChatJob>,
     /// Mode results awaiting review.
     pub reviews: Vec<ChatReview>,
+    /// Artifact publish requests awaiting user approval.
+    #[serde(default)]
+    pub artifact_approvals: Vec<crate::share::ChatArtifactApproval>,
     /// Bumped when a file change is journaled in this session or a descendant.
     #[serde(default)]
     pub files_revision: u64,
@@ -1283,7 +1288,12 @@ pub struct ChatForkInfo {
 )]
 pub enum ChatLinkTarget {
     /// A file or directory on the session's host (daemon-absolute for remote folders).
-    File { path: String, is_dir: bool },
+    File {
+        path: String,
+        is_dir: bool,
+        #[serde(default)]
+        read_only: bool,
+    },
     /// Text a host scheme renders itself.
     Virtual { text: String },
     /// Not a scheme this session registers.

@@ -94,6 +94,14 @@ pub enum ApiError {
     /// streamed path instead of matching on message text.
     #[error("File is {size} bytes; the read limit is {limit} bytes")]
     TooLarge { size: u64, limit: u64 },
+
+    /// A custom artifact subdomain slug is already claimed on the share host.
+    #[error("{message}")]
+    ShareSlugTaken { slug: String, message: String },
+
+    /// A configured share host could not be reached.
+    #[error("{message}")]
+    ShareHostUnavailable { host: String, message: String },
 }
 
 impl Serialize for ApiError {
@@ -136,6 +144,12 @@ impl From<ApiError> for WireError {
             ApiError::Deleted { path } => WireError::Deleted { path },
             ApiError::LspAlreadyActive { session_id } => WireError::LspAlreadyActive { session_id },
             ApiError::TooLarge { size, limit } => WireError::TooLarge { size, limit },
+            ApiError::ShareSlugTaken { slug, message } => {
+                WireError::ShareSlugTaken { slug, message }
+            }
+            ApiError::ShareHostUnavailable { host, message } => {
+                WireError::ShareHostUnavailable { host, message }
+            }
         }
     }
 }
@@ -175,6 +189,12 @@ impl From<WireError> for ApiError {
             WireError::TooLarge { size, limit } => ApiError::TooLarge { size, limit },
             WireError::Unauthorized { message } | WireError::JoinAccepted { message } => {
                 ApiError::Service(message)
+            }
+            WireError::ShareSlugTaken { slug, message } => {
+                ApiError::ShareSlugTaken { slug, message }
+            }
+            WireError::ShareHostUnavailable { host, message } => {
+                ApiError::ShareHostUnavailable { host, message }
             }
         }
     }
@@ -248,6 +268,54 @@ mod tests {
         match ApiError::from(wire) {
             ApiError::Io(message) => assert_eq!(message, "disk full"),
             error => panic!("expected Io, got {error:?}"),
+        }
+    }
+
+    #[test]
+    fn share_slug_taken_round_trips_over_wire() {
+        let wire = WireError::from(ApiError::ShareSlugTaken {
+            slug: "my-demo".to_string(),
+            message: "slug already taken".to_string(),
+        });
+        assert_eq!(
+            wire,
+            WireError::ShareSlugTaken {
+                slug: "my-demo".to_string(),
+                message: "slug already taken".to_string(),
+            }
+        );
+
+        match ApiError::from(wire) {
+            ApiError::ShareSlugTaken { slug, message } => {
+                assert_eq!(slug, "my-demo");
+                assert_eq!(message, "slug already taken");
+            }
+            error => panic!("expected ShareSlugTaken, got {error:?}"),
+        }
+    }
+
+    #[test]
+    fn share_host_unavailable_round_trips_over_wire() {
+        let error = ApiError::ShareHostUnavailable {
+            host: "host-1".to_string(),
+            message: "share host offline".to_string(),
+        };
+        assert_eq!(error.to_string(), "share host offline");
+        let wire = WireError::from(error);
+        assert_eq!(
+            wire,
+            WireError::ShareHostUnavailable {
+                host: "host-1".to_string(),
+                message: "share host offline".to_string(),
+            }
+        );
+
+        match ApiError::from(wire) {
+            ApiError::ShareHostUnavailable { host, message } => {
+                assert_eq!(host, "host-1");
+                assert_eq!(message, "share host offline");
+            }
+            error => panic!("expected ShareHostUnavailable, got {error:?}"),
         }
     }
 

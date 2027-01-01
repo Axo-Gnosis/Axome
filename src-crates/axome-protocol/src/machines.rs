@@ -84,6 +84,8 @@ pub struct MemberMachine {
 pub struct MemberList {
     pub machines: Vec<MemberMachine>,
     pub relays: Vec<SharedRelay>,
+    #[serde(default)]
+    pub share_hosts: Vec<crate::share::SharedShareHost>,
 }
 
 /// A coordinator's answer to a sync. `NotMember` means the caller is not on

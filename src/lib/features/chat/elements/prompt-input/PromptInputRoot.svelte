@@ -40,7 +40,9 @@
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { getChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
   import { resolveProjectFile } from '$lib/utils/paths'
-  import { NOTE_SCHEME } from '$lib/utils/urls'
+  import { ARTIFACT_SCHEME, NOTE_SCHEME } from '$lib/utils/urls'
+  import { getShareHosts } from '$lib/features/sharing/state.svelte'
+  import { hostOf } from '$lib/utils/location'
   import {
     promptSchema,
     partsDocument,
@@ -63,7 +65,15 @@
   import { promptInputDropTarget } from '$lib/features/dnd/adapters/prompt-input'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { blobBase64, fileReference, onHost, readAttachment, uniqueName } from './attachments'
-  import { listedMentions, mentionAt, mentionLister, outsidePrefix, type Listing } from './mentions'
+  import {
+    artifactMentionAt,
+    listedMentions,
+    matchShareUrl,
+    mentionAt,
+    mentionLister,
+    outsidePrefix,
+    type Listing
+  } from './mentions'
   import { cn } from '$lib/utils/cn'
   import { KeyHint } from '$lib/components/ui/kbd'
   import PromptTextView from './PromptTextView.svelte'
@@ -101,6 +111,7 @@
     checklist = false,
     predict = true,
     notes,
+    artifacts,
     targets,
     class: className
   }: {
@@ -151,6 +162,8 @@
     predict?: boolean
     /** Notes the `#` picker offers; omitted: `#` is plain text. */
     notes?: (query: string) => { id: string; label: string; detail?: string }[]
+    /** Artifacts the `@@` picker offers; omitted: `@@` is plain text. */
+    artifacts?: (query: string) => { artifactId: string; title: string; subtitle?: string }[]
     /** Targets the `!` picker offers (e.g. team members to wake); omitted: `!` is plain text. */
     targets?: {
       group?: string
@@ -185,7 +198,7 @@
   const mode = $derived(onMode ? invokedCommand(parts, commands, 'mode') : null)
   const registered = $derived(onCommand ? invokedCommand(parts, commands, 'registered') : null)
   type Query =
-    | { kind: 'file' | 'command' | 'note' | 'target'; text: string; from: number; to: number }
+    | { kind: 'file' | 'command' | 'note' | 'artifact' | 'target'; text: string; from: number; to: number }
     | { kind: 'argument'; text: string; from: number; to: number; arg: CommandArgument }
   let query = $state.raw<Query | null>(null)
   let hasTargetNodes = $state(false)
@@ -208,6 +221,7 @@
     path?: string
     value?: string
     noteId?: string
+    artifactId?: string
     targetId?: string
     stoppedTarget?: ExtensionSettingsTarget | null
   }
@@ -257,6 +271,16 @@
         detail: note.detail,
         icon: NoteIcon,
         noteId: note.id
+      }))
+    }
+    if (query?.kind === 'artifact') {
+      return (artifacts?.(query.text) ?? []).map((artifact) => ({
+        key: artifact.artifactId,
+        group: 'Artifacts',
+        label: artifact.title,
+        detail: artifact.subtitle,
+        icon: Layers01Icon,
+        artifactId: artifact.artifactId
       }))
     }
     if (query?.kind === 'target') {
@@ -559,6 +583,8 @@
       placeChip({ type: 'file', path: item.path }, from, to)
     } else if (item.noteId) {
       placeChip({ type: 'file', path: NOTE_SCHEME + item.noteId }, from, to)
+    } else if (item.artifactId) {
+      placeChip({ type: 'file', path: ARTIFACT_SCHEME + item.artifactId }, from, to)
     } else if (item.targetId) {
       placeNode(promptSchema.node('target', { id: item.targetId, label: item.label }), from, to)
     }
@@ -636,9 +662,10 @@
     } else {
       const text = full.slice(0, caret)
       const slash = catalog.length ? /^\/(\S*)$/.exec(text) : null
-      const mention = mentionAt.exec(text)
-      const tag = notes && !slash && !mention ? /(?:^|\s)#(\S*)$/.exec(text) : null
-      const target = targets && !slash && !mention && !tag ? /(?:^|\s)!([^\s!]*)$/.exec(text) : null
+      const artifact = artifacts && !slash ? artifactMentionAt.exec(text) : null
+      const mention = !slash && !artifact ? mentionAt.exec(text) : null
+      const tag = notes && !slash && !artifact && !mention ? /(?:^|\s)#(\S*)$/.exec(text) : null
+      const target = targets && !slash && !artifact && !mention && !tag ? /(?:^|\s)!([^\s!]*)$/.exec(text) : null
       const slot = line?.slot
       const choices = slot && fieldChoices(slot.field, models)
       query =
@@ -653,18 +680,25 @@
                   from: 1,
                   to: selection.from + /^\S*/.exec(full.slice(caret))![0].length
                 }
-              : mention
-                ? { kind: 'file', text: mention[1], from: selection.from - mention[1].length - 1, to: selection.from }
-                : tag
-                  ? { kind: 'note', text: tag[1], from: selection.from - tag[1].length - 1, to: selection.from }
-                  : target
-                    ? {
-                        kind: 'target',
-                        text: target[1],
-                        from: selection.from - target[1].length - 1,
-                        to: selection.from
-                      }
-                    : null
+              : artifact
+                ? {
+                    kind: 'artifact',
+                    text: artifact[1],
+                    from: selection.from - artifact[1].length - 2,
+                    to: selection.from
+                  }
+                : mention
+                  ? { kind: 'file', text: mention[1], from: selection.from - mention[1].length - 1, to: selection.from }
+                  : tag
+                    ? { kind: 'note', text: tag[1], from: selection.from - tag[1].length - 1, to: selection.from }
+                    : target
+                      ? {
+                          kind: 'target',
+                          text: target[1],
+                          from: selection.from - target[1].length - 1,
+                          to: selection.from
+                        }
+                      : null
     }
     if (query?.text !== previous)
       active = Math.max(
@@ -891,7 +925,7 @@
     if (disabled || node.type.name !== 'part') return false
     const part = node.attrs.part as ChatPart
     if (part.type === 'paste') return openText(pos, true)
-    if (part.type !== 'file' || part.path.startsWith(NOTE_SCHEME)) return false
+    if (part.type !== 'file' || part.path.startsWith(NOTE_SCHEME) || part.path.startsWith(ARTIFACT_SCHEME)) return false
     const typed = partText(part)
     const start = pos + typed.indexOf(part.path)
     const tr = view!.state.tr.replaceWith(pos, pos + node.nodeSize, promptSchema.text(typed))
@@ -932,7 +966,10 @@
     }
     const text = data.getData('text/plain').replace(/\r\n?/g, '\n')
     if (text) {
-      if (isLargePaste(text)) {
+      const slug = artifacts ? matchShareUrl(text, getShareHosts(hostOf(owner.folderPath))) : null
+      if (slug) {
+        insertPart({ type: 'file', path: ARTIFACT_SCHEME + slug })
+      } else if (isLargePaste(text)) {
         insertPart({ type: 'paste', text })
         if (textView) pasteHint = text.split('\n').length
       } else focus(text)
@@ -1179,9 +1216,11 @@
           ? 'Project paths'
           : query?.kind === 'note'
             ? 'Notes'
-            : query?.kind === 'target'
-              ? (targets?.group ?? 'Wake targets')
-              : 'Commands'}
+            : query?.kind === 'artifact'
+              ? 'Artifacts'
+              : query?.kind === 'target'
+                ? (targets?.group ?? 'Wake targets')
+                : 'Commands'}
       {items}
       {active}
       onPick={(index) => choose(index)}
@@ -1241,6 +1280,7 @@
             {#if catalog.length}<span><span class="font-mono text-muted">/</span> commands</span>{/if}
             <span><span class="font-mono text-muted">@</span> files</span>
             {#if notes}<span><span class="font-mono text-muted">#</span> notes</span>{/if}
+            {#if artifacts}<span><span class="font-mono text-muted">@@</span> artifacts</span>{/if}
             {#if targets}<span><span class="font-mono text-muted">!</span> wake</span>{/if}
           </span>
         {/if}

@@ -11,6 +11,7 @@ export const IDLE_CHAT_SUMMARY: ActiveChatSummary = {
   pendingQuestions: null,
   waitingAgentText: null,
   pendingReviews: 0,
+  pendingArtifactApprovals: 0,
   activeCommands: 0,
   activeChildren: 0,
   tone: 'idle'
@@ -24,7 +25,8 @@ export function projectActiveChats(chats: readonly ActiveChatItem[]): Map<string
   return new Map(
     chats.map((chat) => {
       const { summary } = chat
-      const waiting = summary.pendingQuestions !== null || summary.pendingReviews > 0
+      const waiting =
+        summary.pendingQuestions !== null || summary.pendingReviews > 0 || summary.pendingArtifactApprovals > 0
       const busy = summary.running || summary.activeCommands > 0 || summary.activeChildren > 0
       return [
         chatHostKey(chat.folderPath, chat.sessionId),

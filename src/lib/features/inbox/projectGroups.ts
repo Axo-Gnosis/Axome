@@ -2,7 +2,7 @@ import type { ActiveTerminalItem, CompletedTerminalItem, ProjectRow } from '$lib
 import { hostOf, splitLocation } from '$lib/utils/location'
 import { folderName } from '$lib/utils/paths'
 import { DEFAULT_INBOX_SORT, isUnread, parseTimestamp, sortInboxItems, type InboxItem, type InboxSort } from './items'
-import { describeRow } from './presentation'
+import { describeRow, isWaitingRow } from './presentation'
 
 export const PROJECT_SECTIONS = {
   pinned: 'Pinned',
@@ -53,7 +53,7 @@ function pickPrimary(
 
 function chatUrgency(item: InboxItem): number {
   const { kind } = describeRow(item)
-  if (kind === 'question' || kind === 'review') return 3
+  if (isWaitingRow(kind)) return 3
   if (kind === 'reply' || kind === 'updated') return 2
   if (kind === 'failed' || kind === 'interrupted') return isUnread(item) ? 2 : 1
   return 0
@@ -70,19 +70,10 @@ function projectAttention(chats: readonly InboxItem[]): ProjectAttentionTone {
   let hasFailed = false
   let hasUnread = false
   for (const chat of chats) {
-    switch (describeRow(chat).kind) {
-      case 'question':
-      case 'review':
-        return 'waiting'
-      case 'failed':
-      case 'interrupted':
-        hasFailed = true
-        break
-      case 'reply':
-      case 'updated':
-        hasUnread = true
-        break
-    }
+    const { kind } = describeRow(chat)
+    if (isWaitingRow(kind)) return 'waiting'
+    if (kind === 'failed' || kind === 'interrupted') hasFailed = true
+    else if (kind === 'reply' || kind === 'updated') hasUnread = true
   }
   if (hasFailed) return 'danger'
   if (hasUnread) return 'bright'

@@ -19,6 +19,7 @@ mod notes;
 mod predict;
 mod projects;
 mod settings;
+mod share;
 mod shells;
 mod shortcuts;
 mod tasks;

@@ -4,14 +4,33 @@ const SCHEME_URL = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/
 export const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 
 /** Schemes a chat session resolves: axo's built-ins and Axome's host schemes. */
-export const SESSION_SCHEMES = ['local', 'artifact', 'skill', 'memory', 'doc', 'note', 'proc', 'agent', 'tool', 'axo']
+export const SESSION_SCHEMES = [
+  'local',
+  'out',
+  'artifact',
+  'skill',
+  'memory',
+  'doc',
+  'note',
+  'proc',
+  'agent',
+  'tool',
+  'axo'
+]
 
 export const NOTE_SCHEME = 'note://'
+export const ARTIFACT_SCHEME = 'artifact://'
 
 /** A `note://` reference: the note itself (`name: null`) or a file stored with it. */
 export interface NoteUrl {
   id: string
   name: string | null
+}
+
+/** An `artifact://` reference: the artifact itself (`path: null`) or a cached file inside it. */
+export interface ArtifactUrl {
+  id: string
+  path: string | null
 }
 
 /** A literal `<scheme>://…` URL: no sanitizing or special casing. */
@@ -50,15 +69,36 @@ export function decodeUrlPath(value: string): string {
 }
 
 /**
+ * Reads a `<scheme>://` URL (case-insensitive scheme): trailing slashes dropped, then `<id>` or
+ * `<id>/<rest>`, each segment percent-decoded with malformed escapes kept literal.
+ * Null when the URL does not start with `<scheme>://` or has an empty id.
+ */
+export function parseSchemeRef(url: string, scheme: string): { id: string; rest: string | null } | null {
+  const prefix = `${scheme.toLowerCase()}://`
+  if (!url.toLowerCase().startsWith(prefix)) return null
+  const body = url.slice(prefix.length).replace(/\/+$/, '')
+  const slash = body.indexOf('/')
+  const id = decodeUrlPath(slash < 0 ? body : body.slice(0, slash))
+  const rest = slash < 0 ? null : decodeUrlPath(body.slice(slash + 1))
+  return id ? { id, rest } : null
+}
+
+/**
  * Reads a `note://` URL (case-insensitive scheme): trailing slashes dropped, then `<id>` or
  * `<id>/<name>`, each segment percent-decoded with malformed escapes kept literal.
  * Null when the URL does not start with `note://` or has an empty id; the backend validates the components themselves.
  */
 export function parseNoteUrl(url: string): NoteUrl | null {
-  if (!/^note:\/\//i.test(url)) return null
-  const path = url.replace(/^note:\/\//i, '').replace(/\/+$/, '')
-  const slash = path.indexOf('/')
-  const id = decodeUrlPath(slash < 0 ? path : path.slice(0, slash))
-  const name = slash < 0 ? null : decodeUrlPath(path.slice(slash + 1))
-  return id ? { id, name } : null
+  const parsed = parseSchemeRef(url, 'note')
+  return parsed ? { id: parsed.id, name: parsed.rest } : null
+}
+
+/**
+ * Reads an `artifact://` URL (case-insensitive scheme): trailing slashes dropped, then `<id>` or
+ * `<id>/<path>`, each segment percent-decoded with malformed escapes kept literal.
+ * Null when the URL does not start with `artifact://` or has an empty id.
+ */
+export function parseArtifactUrl(url: string): ArtifactUrl | null {
+  const parsed = parseSchemeRef(url, 'artifact')
+  return parsed ? { id: parsed.id, path: parsed.rest } : null
 }

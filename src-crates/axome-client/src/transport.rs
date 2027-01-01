@@ -1,5 +1,8 @@
 use crate::{ClientError, Identity};
-use axome_protocol::rpc::{ALPN, MAX_STREAMS_PER_CONNECTION};
+use axome_protocol::{
+    machines::MachineRoute,
+    rpc::{ALPN, MAX_STREAMS_PER_CONNECTION},
+};
 pub use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{
     endpoint::{presets, Builder, IdleTimeout, PortmapperConfig, QuicTransportConfig},
@@ -7,7 +10,7 @@ use iroh::{
 };
 pub use iroh::{Endpoint, EndpointAddr};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -21,6 +24,12 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// The endpoint every Axome node starts from: its identity, stream limits and
 /// idle timeout. `accept` admits incoming Axome connections.
 pub fn builder(identity: &Identity, accept: bool) -> Builder {
+    builder_with_alpn(identity, ALPN, accept)
+}
+
+/// Like [`builder`], but configures a caller-supplied ALPN protocol identifier
+/// (for example `axome_protocol::share::SHARE_ALPN`).
+pub fn builder_with_alpn(identity: &Identity, alpn: &[u8], accept: bool) -> Builder {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(MAX_STREAMS_PER_CONNECTION.into())
         .max_concurrent_uni_streams(0u32.into())
@@ -33,7 +42,7 @@ pub fn builder(identity: &Identity, accept: bool) -> Builder {
         .secret_key(identity.secret())
         .transport_config(transport);
     if accept {
-        builder.alpns(vec![ALPN.to_vec()])
+        builder.alpns(vec![alpn.to_vec()])
     } else {
         builder
     }
@@ -50,4 +59,34 @@ pub async fn loopback_endpoint(identity: &Identity, accept: bool) -> Result<Endp
         .bind()
         .await
         .map_err(|error| ClientError::transport("bind loopback endpoint", format!("{error:#}")))
+}
+
+/// Extract sorted, deduplicated direct IP addresses bound by `endpoint`,
+/// excluding unspecified addresses and IPv6 unicast link-local addresses.
+pub fn direct_addresses(endpoint: &Endpoint) -> Vec<String> {
+    let mut addresses: Vec<String> = endpoint
+        .addr()
+        .ip_addrs()
+        .filter(|addr| {
+            !addr.ip().is_unspecified()
+                && !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+        })
+        .map(ToString::to_string)
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+/// Classify the currently selected path of `connection` as relayed or direct IP.
+pub fn connection_route(connection: &Connection) -> Option<MachineRoute> {
+    let paths = connection.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    if path.is_relay() {
+        Some(MachineRoute::Relay)
+    } else if path.is_ip() {
+        Some(MachineRoute::Direct)
+    } else {
+        None
+    }
 }

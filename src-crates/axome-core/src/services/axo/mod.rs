@@ -128,6 +128,7 @@ pub(crate) struct AxoService {
     pub(crate) browser: Arc<axome_browser::BrowserService>,
     pub(crate) memory: Arc<crate::services::memory::MemoryService>,
     notes: Arc<NotesService>,
+    share: Arc<crate::services::share::ShareService>,
     login: tokio::sync::Mutex<Option<login::Login>>,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     scope_release_deferred: Mutex<HashSet<PathBuf>>,
@@ -193,7 +194,13 @@ impl Drop for OpeningFolderGuard<'_> {
                 None => false,
             }
         };
-        if !last || !self.service.scope_release_deferred.lock().contains(&self.folder) {
+        if !last
+            || !self
+                .service
+                .scope_release_deferred
+                .lock()
+                .contains(&self.folder)
+        {
             return;
         }
         let has_root = self
@@ -431,8 +438,9 @@ impl AxoService {
         events: EventSink<HostEvent>,
         notes: Arc<NotesService>,
         browser: Arc<axome_browser::BrowserService>,
+        share: Arc<crate::services::share::ShareService>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|this: &Weak<Self>| {
+        let service = Arc::new_cyclic(|this: &Weak<Self>| {
             let credentials = Arc::new(FileCredentialStore::new(
                 dirs.data.join("axo").join("auth.json"),
             ));
@@ -452,6 +460,7 @@ impl AxoService {
                 browser,
                 memory,
                 notes,
+                share: Arc::clone(&share),
                 dirs,
                 supervision,
                 bun,
@@ -470,7 +479,51 @@ impl AxoService {
                 index: OnceLock::new(),
                 closed: AtomicBool::new(false),
             }
-        })
+        });
+        let weak = Arc::downgrade(&service);
+        share.bind_session_notifier(Arc::new(move |session_id| {
+            if let Some(service) = weak.upgrade() {
+                service.refresh_artifact_approvals(session_id);
+            }
+        }));
+        service
+    }
+
+    pub(crate) fn refresh_share_registrations(self: &Arc<Self>) {
+        let service = Arc::clone(self);
+        self.spawn_background(async move {
+            let roots: Vec<_> = service
+                .sessions
+                .lock()
+                .values()
+                .filter(|live| live.root_id.is_none())
+                .cloned()
+                .collect();
+            for live in roots {
+                let browser_scope = extensions::canonical_folder(&live.folder)
+                    .unwrap_or_else(|_| live.folder.clone())
+                    .to_string_lossy()
+                    .into_owned();
+                let schemes = service.host_schemes(&live.folder);
+                let tools = service.host_tools(&live.folder, browser_scope);
+                if let Err(error) = live.session.set_schemes(schemes).await {
+                    tracing::warn!(%error, session_id = %live.id, "could not refresh session schemes");
+                }
+                if let Err(error) = live.session.set_tools(tools).await {
+                    tracing::warn!(%error, session_id = %live.id, "could not refresh session tools");
+                }
+            }
+        });
+    }
+
+    fn refresh_artifact_approvals(&self, session_id: &str) {
+        let live = self.sessions.lock().get(session_id).cloned();
+        if let Some(live) = live {
+            let approvals = self.share.pending_for_session(session_id);
+            if live.set_artifact_approvals(approvals) {
+                self.emit_active_work();
+            }
+        }
     }
 
     /// Installs `engine`, built by a test over `self.store`, as `build_engine` would.
@@ -872,14 +925,7 @@ impl AxoService {
             tracing::warn!(%error, "could not read plansDir; using the default");
             axome_protocol::axo_settings::DEFAULT_PLANS_DIR.to_owned()
         });
-        let mut tools = self.web.host_tools(folder);
-        tools.extend(
-            self.browser
-                .host_tools(browser_scope, config::browser_config(&self.dirs, folder)),
-        );
-        tools.extend(self.memory.host_tools(folder));
-        tools.extend(self.notes.host_tools(folder));
-        tools.push(axo_steps::host_tool());
+        let tools = self.host_tools(folder, browser_scope);
         let options = owner.compose(SessionOptions {
             cwd: folder.to_owned(),
             model,
@@ -903,10 +949,13 @@ impl AxoService {
                 tools,
                 schemes: self.host_schemes(folder),
                 commands: commands::host_commands(),
-                tool_policies: vec![Arc::new(plan::PlanNames {
-                    dirs: self.dirs.clone(),
-                    folder: folder.to_owned(),
-                })],
+                tool_policies: vec![
+                    Arc::new(plan::PlanNames {
+                        dirs: self.dirs.clone(),
+                        folder: folder.to_owned(),
+                    }),
+                    Arc::new(crate::services::share::tool::ArtifactPolicy),
+                ],
                 ..Default::default()
             },
             recovery: RecoveryPolicy::Resume,
@@ -915,10 +964,28 @@ impl AxoService {
         Ok((options, recorded, owner))
     }
 
+    fn host_tools(&self, folder: &Path, browser_scope: String) -> Vec<axo::HostTool> {
+        let mut tools = self.web.host_tools(folder);
+        tools.extend(
+            self.browser
+                .host_tools(browser_scope, config::browser_config(&self.dirs, folder)),
+        );
+        tools.extend(self.memory.host_tools(folder));
+        tools.extend(self.notes.host_tools(folder));
+        if self.share.has_hosts() {
+            tools.extend(self.share.host_tools());
+        }
+        tools.push(axo_steps::host_tool());
+        tools
+    }
+
     fn host_schemes(&self, folder: &Path) -> Vec<Arc<dyn axo::Scheme>> {
         let mut schemes = self.web.host_schemes();
         schemes.extend(self.memory.scheme(folder));
         schemes.push(self.notes.scheme(folder));
+        if self.share.has_hosts() {
+            schemes.push(self.share.scheme());
+        }
         schemes
     }
 
@@ -960,6 +1027,46 @@ impl AxoService {
         }
     }
 
+    pub(crate) async fn artifact_approve(
+        &self,
+        folder: &Path,
+        id: &str,
+        call_id: &str,
+        input: axome_protocol::share::ArtifactApproveInput,
+    ) -> Result<(), ApiError> {
+        let _held = self
+            .held(folder, id, false)?
+            .ok_or_else(|| ApiError::NotFound(format!("axo session {id}")))?;
+        self.share.approve(id, call_id, input).await
+    }
+
+    pub(crate) fn artifact_decline(
+        &self,
+        folder: &Path,
+        id: &str,
+        call_id: &str,
+        reason: Option<String>,
+    ) -> Result<(), ApiError> {
+        let _held = self
+            .held(folder, id, false)?
+            .ok_or_else(|| ApiError::NotFound(format!("axo session {id}")))?;
+        self.share.decline(id, call_id, reason)
+    }
+
+    pub(crate) fn artifact_set_auto_approve(
+        &self,
+        folder: &Path,
+        id: &str,
+        artifact_id: &str,
+        enabled: bool,
+    ) -> Result<(), ApiError> {
+        let _held = self
+            .held(folder, id, false)?
+            .ok_or_else(|| ApiError::NotFound(format!("axo session {id}")))?;
+        self.share.set_auto_approve(id, artifact_id, enabled);
+        Ok(())
+    }
+
     /// `live` for input that starts or joins a run, admitted so `finish` refuses until it lands.
     async fn admitted(&self, folder: &Path, id: &str) -> Result<Held<'_>, ApiError> {
         // Evicted between load and admission: load again, which refuses a chat now Done.
@@ -973,10 +1080,12 @@ impl AxoService {
     async fn lock_opening(&self, id: &str) -> OpeningGuard<'_> {
         let gate = {
             let mut opening = self.opening.lock();
-            let entry = opening.entry(id.to_owned()).or_insert_with(|| OpeningEntry {
-                gate: Arc::new(tokio::sync::Mutex::new(())),
-                waiters: 0,
-            });
+            let entry = opening
+                .entry(id.to_owned())
+                .or_insert_with(|| OpeningEntry {
+                    gate: Arc::new(tokio::sync::Mutex::new(())),
+                    waiters: 0,
+                });
             entry.waiters += 1;
             Arc::clone(&entry.gate)
         };
@@ -1320,6 +1429,7 @@ impl AxoService {
     }
     // Called with the registry locked so reopen cannot miss the retirement barrier.
     fn retire(&self, live: Arc<LiveSession>, capture: bool) {
+        self.share.clear_session(&live.id);
         live.abort_relay();
         if live.root_id.is_none() {
             self.abort_board_relay(&live.id);
@@ -2772,24 +2882,24 @@ impl AxoService {
             if live.folder != folder {
                 return Err(ApiError::NotFound(format!("axo session {id}")));
             }
-            let artifact = live
+            let output = live
                 .command_job(&job_id)
                 .ok_or_else(|| ApiError::NotFound(format!("command job {job_id}")))?;
             if let Some(out) = live.watch_command(attach_id, job_id.clone()).await? {
                 return Ok(Some(out));
             }
-            return Self::read_artifact_tail(live.session.schemes(), job_id, artifact).await;
+            return Self::read_out_tail(live.session.schemes(), job_id, output).await;
         }
         let axo = self.axo().await?;
         let info = self.closed_info(&axo, folder, id).await?;
         let (header, entries) = axo.open_session_read(&info.path).await.map_err(axo_error)?;
-        let artifact = axo::jobs_from_entries(&header, &entries)
+        let output = axo::jobs_from_entries(&header, &entries)
             .into_iter()
             .find_map(|job| match job.kind {
-                axo::JobKind::Command { artifact, .. } | axo::JobKind::Script { artifact, .. }
+                axo::JobKind::Command { output, .. } | axo::JobKind::Script { output, .. }
                     if job.id == job_id =>
                 {
-                    Some(artifact)
+                    Some(output)
                 }
                 _ => None,
             })
@@ -2798,15 +2908,15 @@ impl AxoService {
             .schemes(&info.path, Some(project_access(folder)), &[])
             .await
             .map_err(axo_error)?;
-        Self::read_artifact_tail(&schemes, job_id, artifact).await
+        Self::read_out_tail(&schemes, job_id, output).await
     }
 
-    async fn read_artifact_tail(
+    async fn read_out_tail(
         schemes: &axo::Schemes,
         job_id: String,
-        artifact: u64,
+        output: u64,
     ) -> Result<Option<ChatJobOutput>, ApiError> {
-        // axo creates the artifact when the command starts, so a missing one means
+        // axo creates the output file when the command starts, so a missing one means
         // its retained output was lost.
         fn unavailable() -> ChatJobOutput {
             ChatJobOutput {
@@ -2817,56 +2927,23 @@ impl AxoService {
             }
         }
 
-        let artifact_ref = format!("artifact://{artifact}");
-        let Some(url) = schemes.exact(&artifact_ref) else {
-            return Err(ApiError::NotFound(artifact_ref));
+        let Some(path) = schemes.outputs().find(output) else {
+            return Ok(Some(unavailable()));
         };
-        let target = match schemes.resolve(&url).await {
-            Ok(target) => target,
-            Err(error) if error.0.contains("not found") => {
+        let output = match axo::CommandOutput::open(job_id.clone(), output, &path) {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(unavailable()));
             }
-            Err(error) => return Err(ApiError::InvalidArgument(error.to_string())),
+            Err(err) => return Err(ApiError::Io(format!("{}: {err}", path.display()))),
         };
-        match target {
-            axo::schemes::Target::File { path, .. } => {
-                let output = match axo::CommandOutput::open(job_id.clone(), artifact, &path) {
-                    Ok(output) => output,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Some(unavailable()));
-                    }
-                    Err(err) => return Err(ApiError::Io(format!("{}: {err}", path.display()))),
-                };
-                let (progress, truncated, chunks, _) = live::read_tail(&output).await?;
-                Ok(Some(ChatJobOutput {
-                    chunks,
-                    capture_failed: progress.capture_failed,
-                    truncated,
-                    done: true,
-                }))
-            }
-            axo::schemes::Target::Virtual => {
-                let text = schemes
-                    .read(&url)
-                    .await
-                    .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
-                let bytes = text.as_bytes();
-                let truncated = bytes.len() as u64 > live::MAX_JOB_SCROLLBACK_BYTES;
-                let start = bytes
-                    .len()
-                    .saturating_sub(live::MAX_JOB_SCROLLBACK_BYTES as usize);
-                let text = live::utf8_tail(&bytes[start..], truncated);
-                Ok(Some(ChatJobOutput {
-                    chunks: vec![ChatOutputChunk {
-                        stream: ChatOutputStream::Merged,
-                        text,
-                    }],
-                    capture_failed: false,
-                    truncated,
-                    done: true,
-                }))
-            }
-        }
+        let (progress, truncated, chunks, _) = live::read_tail(&output).await?;
+        Ok(Some(ChatJobOutput {
+            chunks,
+            capture_failed: progress.capture_failed,
+            truncated,
+            done: true,
+        }))
     }
     pub(crate) async fn run_command(
         &self,
@@ -2940,13 +3017,14 @@ impl AxoService {
             }
         };
         match resolved {
-            axo::schemes::Target::File { path, .. } => {
+            axo::schemes::Target::File { path, writable } => {
                 let metadata = tokio::fs::metadata(&path)
                     .await
                     .map_err(|error| ApiError::NotFound(format!("{}: {error}", path.display())))?;
                 Ok(ChatLinkTarget::File {
                     path: path.to_string_lossy().into_owned(),
                     is_dir: metadata.is_dir(),
+                    read_only: !writable,
                 })
             }
             axo::schemes::Target::Virtual => {
@@ -3017,6 +3095,7 @@ impl AxoService {
         Ok(Some(ChatLinkTarget::File {
             path: canonical_target.to_string_lossy().into_owned(),
             is_dir: metadata.is_dir(),
+            read_only: true,
         }))
     }
     /// The persisted tree of session `id`, verified to belong to `folder`. Synchronous file
@@ -3059,10 +3138,7 @@ impl AxoService {
     ) -> Result<(), ApiError> {
         let live = self.live(folder, id).await?;
         let target = live.select_branch_target(&entry_id)?;
-        live.session
-            .navigate(Some(target))
-            .await
-            .map_err(axo_error)
+        live.session.navigate(Some(target)).await.map_err(axo_error)
     }
     pub(crate) async fn fork(
         &self,
@@ -3466,6 +3542,7 @@ async fn build_readonly_state(
             auto_paused: false,
             jobs,
             reviews: Vec::new(),
+            artifact_approvals: Vec::new(),
             files_revision: 0,
             available_models: Vec::new(),
             available_thinking: Vec::new(),

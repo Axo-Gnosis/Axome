@@ -261,7 +261,7 @@ function decodeTextTarget(target: unknown): DiskTarget | SnapshotTarget | null {
   if (!isRecord(target)) return null
   if (target.kind === 'disk') {
     return isAbsoluteDocumentPath(target.path) && textTargetName({ kind: 'disk', path: target.path })
-      ? { kind: 'disk', path: target.path }
+      ? { kind: 'disk', path: target.path, ...(target.readOnly === true ? { readOnly: true } : {}) }
       : null
   }
   return target.kind === 'snapshot' ? decodeSnapshot(target) : null

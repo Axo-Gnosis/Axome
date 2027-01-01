@@ -6,12 +6,14 @@ use axome_core::errors::ApiError;
 use axome_protocol::{
     machines::{Member, MemberList, MemberMachine, MemberSync},
     rpc::WireError,
+    share::SharedShareHost,
 };
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{fs, io, path::Path, sync::Arc};
 
 const MEMBERS: &str = "members.json";
+const SHARE_HOSTS: &str = "coordinator_share_hosts.json";
 
 pub(crate) fn read<T: DeserializeOwned>(dir: &Path, file: &str) -> io::Result<Option<T>> {
     match fs::read(dir.join(file)) {
@@ -24,29 +26,74 @@ pub(crate) fn read<T: DeserializeOwned>(dir: &Path, file: &str) -> io::Result<Op
 }
 
 pub(crate) fn write(dir: &Path, file: &str, value: &impl Serialize) -> io::Result<()> {
-    // NamedTempFile is private (0600), and on the same filesystem as the target.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut temp, value)?;
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join(file))?;
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    axome_client::peer_auth::atomic_write_private(dir, file, &bytes, false)?;
     sync_committed_dir(dir);
     Ok(())
-}
-
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    fs::File::open(dir)?.sync_all()
 }
 
 /// The change is already visible to authorization checks. A failed directory
 /// sync cannot roll it back; callers must still publish the committed state.
 pub(crate) fn sync_committed_dir(dir: &Path) {
-    if let Err(error) = sync_dir(dir) {
+    if let Err(error) = axome_client::peer_auth::sync_dir(dir) {
         tracing::error!(%error, "Directory sync failed: grant change committed but may not survive power loss");
     }
 }
 
 pub(crate) fn list(data: &Path) -> io::Result<Vec<Member>> {
     Ok(read(data, MEMBERS)?.unwrap_or_default())
+}
+
+pub(crate) fn share_hosts(data: &Path) -> io::Result<Vec<SharedShareHost>> {
+    Ok(read(data, SHARE_HOSTS)?.unwrap_or_default())
+}
+
+/// Upsert a fleet-shared `axome-share` host in `coordinator_share_hosts.json`
+/// (strictly separate from `members.json`). Returns the previous entry, if any,
+/// so a failed pair handshake can roll back cleanly.
+pub(crate) fn register_share_host(
+    data: &Path,
+    entry: SharedShareHost,
+) -> io::Result<Option<SharedShareHost>> {
+    let mut hosts = share_hosts(data)?;
+    let previous = if let Some(existing) = hosts.iter_mut().find(|h| h.id == entry.id) {
+        Some(std::mem::replace(existing, entry))
+    } else {
+        hosts.push(entry);
+        None
+    };
+    write(data, SHARE_HOSTS, &hosts)?;
+    Ok(previous)
+}
+
+pub(crate) fn restore_share_host(
+    data: &Path,
+    id: &str,
+    previous: Option<SharedShareHost>,
+) -> io::Result<()> {
+    let mut hosts = share_hosts(data)?;
+    match previous {
+        Some(entry) => {
+            if let Some(existing) = hosts.iter_mut().find(|h| h.id == id) {
+                *existing = entry;
+            } else {
+                hosts.push(entry);
+            }
+        }
+        None => hosts.retain(|h| h.id != id),
+    }
+    write(data, SHARE_HOSTS, &hosts)
+}
+
+pub(crate) fn remove_share_host(data: &Path, id: &str) -> io::Result<bool> {
+    let mut hosts = share_hosts(data)?;
+    let count = hosts.len();
+    hosts.retain(|h| h.id != id);
+    if count == hosts.len() {
+        return Ok(false);
+    }
+    write(data, SHARE_HOSTS, &hosts)?;
+    Ok(true)
 }
 
 pub(crate) fn join(data: &Path, key: MachineId, name: String) -> io::Result<()> {
@@ -134,7 +181,45 @@ pub(crate) async fn sync(
             addresses: Some(context.config.addresses(&network, None)),
         });
         let relays = context.config.own_relays().map_err(ApiError::from)?;
-        Ok(MemberSync::Members(MemberList { machines, relays }))
+        let share_hosts = share_hosts(data).map_err(ApiError::from)?;
+        Ok(MemberSync::Members(MemberList {
+            machines,
+            relays,
+            share_hosts,
+        }))
+    })
+    .await
+    .map_err(ApiError::from)?
+}
+
+/// Return the coordinator's own machine id plus all current member ids to a
+/// registered `axome-share` host. Strictly rejects any caller not present in
+/// `coordinator_share_hosts.json`.
+pub(crate) async fn share_publishers(
+    context: &Arc<ServerContext>,
+    caller_id: MachineId,
+) -> Result<Vec<String>, WireError> {
+    let _pairing = context.pairing.lock().await;
+    if !context.config.coordinator() {
+        return Err(unauthorized("not a coordinator"));
+    }
+    let context = context.clone();
+    tokio::task::spawn_blocking(move || {
+        let data = &context.dirs.data;
+        let caller = caller_id.to_string();
+        let hosts = share_hosts(data).map_err(ApiError::from)?;
+        if !hosts.iter().any(|h| h.id == caller) {
+            return Err(unauthorized("not a registered share host"));
+        }
+        let members = list(data).map_err(ApiError::from)?;
+        let mut publishers = Vec::with_capacity(members.len() + 1);
+        publishers.push(context.config.machine_id.clone());
+        for member in members {
+            if !publishers.contains(&member.id) {
+                publishers.push(member.id);
+            }
+        }
+        Ok(publishers)
     })
     .await
     .map_err(ApiError::from)?

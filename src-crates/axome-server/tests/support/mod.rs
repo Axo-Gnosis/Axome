@@ -275,6 +275,18 @@ pub fn local_only_requests() -> Vec<Request> {
         Request::MembershipLeave {},
         Request::MembersList {},
         Request::MemberRemove { id: String::new() },
+        Request::ShareHostPair {
+            link: String::new(),
+            name: String::new(),
+            share_with_fleet: false,
+        },
+        Request::ShareHostRemove { id: String::new() },
+        Request::ShareHostSetDefault { id: String::new() },
+        Request::ShareArtifactDownload {
+            host_id: String::new(),
+            id: String::new(),
+            destination: "/nonexistent/axome-test".into(),
+        },
     ]
 }
 

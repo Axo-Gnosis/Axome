@@ -29,6 +29,8 @@
   import { KeyHint } from '$lib/components/ui/kbd'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { pickNotes } from '$lib/features/notes/state.svelte'
+  import { getShareHosts, pickArtifacts } from '$lib/features/sharing/state.svelte'
+  import { hostOf } from '$lib/utils/location'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
@@ -169,6 +171,9 @@
         bind:parts={controller.editing.parts}
         {owner}
         notes={(query) => pickNotes(owner.folderPath, query)}
+        artifacts={getShareHosts(hostOf(owner.folderPath)).length > 0
+          ? (q) => pickArtifacts(owner.folderPath, q)
+          : undefined}
         commands={commands.filter((command) => command.kind === 'skill')}
         {models}
         running={false}

@@ -5,6 +5,7 @@
     CheckmarkCircle02Icon,
     FileValidationIcon,
     HelpCircleIcon,
+    Layers01Icon,
     Message01Icon,
     PauseCircleIcon,
     TerminalIcon,
@@ -18,6 +19,7 @@
   const REASON_GLYPHS: Record<Exclude<RowDescription['kind'], 'idle'>, ReasonGlyph> = {
     question: { icon: HelpCircleIcon, tone: 'text-warning' },
     review: { icon: FileValidationIcon, tone: 'text-warning' },
+    artifact: { icon: Layers01Icon, tone: 'text-warning' },
     failed: { icon: Alert02Icon, tone: 'text-danger' },
     interrupted: { icon: PauseCircleIcon, tone: 'text-warning' },
     reply: { icon: Message01Icon, tone: 'text-bright' },
@@ -37,7 +39,7 @@
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { cn } from '$lib/utils/cn'
   import { formatRowTime, isUnread, type InboxItem } from './items'
-  import { isDefaultBranch } from './presentation'
+  import { isDefaultBranch, isWaitingRow } from './presentation'
   import { highlightSegments } from './query'
 
   let {
@@ -70,7 +72,7 @@
   const previewHighlighted = $derived(searching && preview ? highlightSegments(preview.text, needles) : null)
   const glyph = $derived(reason.kind === 'idle' ? null : REASON_GLYPHS[reason.kind])
 
-  const activeTitle = $derived(unread || reason.kind === 'question' || reason.kind === 'review')
+  const activeTitle = $derived(unread || isWaitingRow(reason.kind))
   const titleClass = $derived(
     cn(
       'min-w-0 flex-1 truncate text-sm',

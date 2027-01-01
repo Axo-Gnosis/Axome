@@ -30,6 +30,7 @@ const live: ChatLive = {
   nestedCalls: [],
   queue: [],
   questions: [],
+  artifactApprovals: [],
   retry: null,
   autoPaused: false,
   filesRevision: 0,

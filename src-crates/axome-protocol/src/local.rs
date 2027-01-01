@@ -42,23 +42,10 @@ pub struct HostDirs {
 impl HostDirs {
     /// `$XDG_{CONFIG,DATA,CACHE}_HOME/axome`, falling back to the home directory.
     pub fn from_env() -> Result<Self, String> {
-        let home = std::env::var_os("HOME");
         Ok(Self {
-            config: directory(
-                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-                home.as_deref(),
-                ".config",
-            )?,
-            data: directory(
-                std::env::var_os("XDG_DATA_HOME").as_deref(),
-                home.as_deref(),
-                ".local/share",
-            )?,
-            cache: directory(
-                std::env::var_os("XDG_CACHE_HOME").as_deref(),
-                home.as_deref(),
-                ".cache",
-            )?,
+            config: xdg_dir("XDG_CONFIG_HOME", ".config", APP_DIR)?,
+            data: xdg_dir("XDG_DATA_HOME", ".local/share", APP_DIR)?,
+            cache: xdg_dir("XDG_CACHE_HOME", ".cache", APP_DIR)?,
         })
     }
 
@@ -114,7 +101,21 @@ impl HostDirs {
     }
 }
 
-fn directory(xdg: Option<&OsStr>, home: Option<&OsStr>, fallback: &str) -> Result<PathBuf, String> {
+/// Resolve `$<env_key>/<app>`, falling back to `$HOME/<home_fallback>/<app>`.
+///
+/// Treats empty env vars (including `HOME=""`) as unset.
+pub fn xdg_dir(env_key: &str, home_fallback: &str, app: &str) -> Result<PathBuf, String> {
+    let xdg = std::env::var_os(env_key);
+    let home = std::env::var_os("HOME");
+    directory(xdg.as_deref(), home.as_deref(), home_fallback, app)
+}
+
+fn directory(
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+    fallback: &str,
+    app: &str,
+) -> Result<PathBuf, String> {
     let base = match xdg.filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
         None => PathBuf::from(
@@ -123,7 +124,7 @@ fn directory(xdg: Option<&OsStr>, home: Option<&OsStr>, fallback: &str) -> Resul
         )
         .join(fallback),
     };
-    Ok(base.join(APP_DIR))
+    Ok(base.join(app))
 }
 
 #[cfg(test)]
@@ -134,20 +135,20 @@ mod tests {
     fn directories_preserve_xdg_and_home_resolution() {
         for fallback in [".config", ".local/share", ".cache"] {
             assert_eq!(
-                directory(Some(OsStr::new("/tmp/xdg")), None, fallback).unwrap(),
+                directory(Some(OsStr::new("/tmp/xdg")), None, fallback, APP_DIR).unwrap(),
                 PathBuf::from("/tmp/xdg/axome")
             );
             assert_eq!(
-                directory(Some(OsStr::new("relative")), None, fallback).unwrap(),
-                PathBuf::from("relative/axome")
+                directory(Some(OsStr::new("relative")), None, fallback, "axome-share").unwrap(),
+                PathBuf::from("relative/axome-share")
             );
             for xdg in [None, Some(OsStr::new(""))] {
                 assert_eq!(
-                    directory(xdg, Some(OsStr::new("/home/test")), fallback).unwrap(),
+                    directory(xdg, Some(OsStr::new("/home/test")), fallback, APP_DIR).unwrap(),
                     Path::new("/home/test").join(fallback).join("axome")
                 );
-                assert!(directory(xdg, None, fallback).is_err());
-                assert!(directory(xdg, Some(OsStr::new("")), fallback).is_err());
+                assert!(directory(xdg, None, fallback, APP_DIR).is_err());
+                assert!(directory(xdg, Some(OsStr::new("")), fallback, APP_DIR).is_err());
             }
         }
     }

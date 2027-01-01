@@ -199,6 +199,7 @@ test('host snapshots rename retained chats but never add another client’s chat
     pendingQuestions: null,
     waitingAgentText: null,
     pendingReviews: 0,
+    pendingArtifactApprovals: 0,
     activeCommands: 0,
     activeChildren: 0
   }

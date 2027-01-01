@@ -30,6 +30,7 @@
     PaintBoardIcon,
     SaveIcon,
     ServerStack01Icon,
+    Share08Icon,
     ShieldKeyIcon,
     SlidersHorizontalIcon,
     SparklesIcon,
@@ -51,6 +52,7 @@
   import ShellView from '$lib/features/settings/views/ShellView.svelte'
   import WindowView from '$lib/features/settings/views/WindowView.svelte'
   import MachinesView from '$lib/features/settings/views/MachinesView.svelte'
+  import SharingView from '$lib/features/settings/views/SharingView.svelte'
   import ProvidersView from '$lib/features/settings/views/ProvidersView.svelte'
   import RolesView from '$lib/features/settings/views/RolesView.svelte'
   import BehaviorView from '$lib/features/settings/views/BehaviorView.svelte'
@@ -62,8 +64,10 @@
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { getSaveStatus } from '../views/autoSaver.svelte'
   import {
+    closeArtifactDetail,
     closeExtensionDetail,
     closeProviderDetail,
+    getArtifactDetail,
     getExtensionContextFolder,
     getExtensionDetail,
     getPageSections,
@@ -127,6 +131,13 @@
           label: 'Machines',
           description: 'This computer, the machines it connects to and its paired devices.',
           icon: icon(ServerStack01Icon)
+        },
+        {
+          id: 'sharing',
+          view: SharingView,
+          label: 'Sharing',
+          description: 'Shared artifacts, share hosts and default publish rules.',
+          icon: icon(Share08Icon)
         }
       ]
     },
@@ -245,13 +256,16 @@
   const remoteSettingsHost = $derived(activeItem.host ? host : null)
   const extensionDetail = $derived(activeItem.id === 'extensions' ? getExtensionDetail() : null)
   const providerDetail = $derived(activeItem.id === 'providers' ? getProviderDetail() : null)
+  const artifactDetail = $derived(activeItem.id === 'sharing' ? getArtifactDetail() : null)
   // The open page's detail view; the page label leads its breadcrumb and Back returns to the page.
   const detailBreadcrumb = $derived(
     extensionDetail
       ? { title: extensionDetail.id, onBack: closeExtensionDetail }
       : providerDetail
         ? { title: providerDetail.label, onBack: closeProviderDetail }
-        : null
+        : artifactDetail
+          ? { title: artifactDetail.title, onBack: closeArtifactDetail }
+          : null
   )
   const extensionFolder = $derived(getExtensionContextFolder())
 
@@ -363,6 +377,7 @@
   $effect(() => {
     void extensionDetail?.id
     void providerDetail?.id
+    void artifactDetail?.id
     untrack(() => {
       if (extensionDetail || !isExtensionProjectScroll()) viewport?.scrollTo({ top: 0 })
     })

@@ -1,6 +1,7 @@
 use crate::{
     config::RunningConfig, events::HostEvents, folders::FolderRegistry, inventory::Inventory,
     membership, network::NetworkSlot, route, runs::RunRegistry, session::Session,
+    share::IrohShareBackend,
 };
 use axome_client::MachineId;
 use axome_core::{errors::ApiError, Host};
@@ -46,6 +47,7 @@ pub(crate) struct ServerContext {
     pub host_events: HostEvents,
     pub inventory: Inventory,
     pub runs: RunRegistry,
+    pub share_backend: Arc<IrohShareBackend>,
     /// Per-connection LSP streams, keyed by session id. A session's stream
     /// owns its server: closing it kills the process.
     pub lsp: crate::lsp_stream::LspStreams,
@@ -56,6 +58,13 @@ impl ServerContext {
         let _ = self.host_events.send(Arc::new(EventFrame::Host {
             host: None,
             event: HostEventWire::MachinesChanged(()),
+        }));
+    }
+
+    pub(crate) fn shares_changed(&self) {
+        let _ = self.host_events.send(Arc::new(EventFrame::Host {
+            host: None,
+            event: HostEventWire::SharesChanged(()),
         }));
     }
 
@@ -90,6 +99,10 @@ impl ServerContext {
             None,
             &Default::default(),
         );
+        let share_backend = Arc::new(IrohShareBackend::new(
+            host.dirs.clone(),
+            crate::config::machine_name(),
+        ));
         Self::new(
             local.id(),
             identity,
@@ -97,6 +110,7 @@ impl ServerContext {
             config,
             events,
             Vec::new(),
+            share_backend,
         )
     }
 
@@ -107,6 +121,7 @@ impl ServerContext {
         config: RunningConfig,
         host_events: HostEvents,
         managed: Vec<Machine>,
+        share_backend: Arc<IrohShareBackend>,
     ) -> Self {
         let inventory = Inventory::new(&dirs, managed);
         Self {
@@ -131,6 +146,7 @@ impl ServerContext {
             inventory,
             lsp: crate::lsp_stream::LspStreams::new(),
             runs: RunRegistry::default(),
+            share_backend,
         }
     }
 }

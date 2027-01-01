@@ -526,6 +526,36 @@ test('a web seed write failure stays dirty even after the tab snapshot was updat
   assert.equal(seed.length, 1)
 })
 
+test('round-trips readOnly: true on a persisted DiskTarget', () => {
+  useClient('window', null)
+  const folderPath = '/repo'
+  const readOnlyTab: RightTab = {
+    kind: 'text',
+    id: 'ro',
+    folderPath,
+    target: { kind: 'disk', path: '/repo/readonly.md', readOnly: true },
+    temporary: false
+  }
+  const writableTab: RightTab = {
+    kind: 'text',
+    id: 'rw',
+    folderPath,
+    target: { kind: 'disk', path: '/repo/writable.md' },
+    temporary: false
+  }
+  saveRightPanes(() => ({
+    [folderPath]: { tabs: [readOnlyTab, writableTab], activeTabId: readOnlyTab.id, layout: 'split' }
+  }))
+  flushWorkbench()
+
+  const restored = loadRightPanes()[folderPath]
+  assert.equal(restored.tabs.length, 2)
+  assert.ok(restored.tabs[0].kind === 'text' && restored.tabs[0].target.kind === 'disk')
+  assert.equal(restored.tabs[0].target.readOnly, true)
+  assert.ok(restored.tabs[1].kind === 'text' && restored.tabs[1].target.kind === 'disk')
+  assert.equal('readOnly' in restored.tabs[1].target, false)
+})
+
 // Keep this last: a committed teardown is terminal for this document.
 test('committed teardown discards queued writes and prevents future saves', () => {
   useClient('window', null)

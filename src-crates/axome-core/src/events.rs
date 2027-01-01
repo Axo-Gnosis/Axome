@@ -42,6 +42,8 @@ pub enum HostEvent {
     ModelsChanged,
     /// Account usage limits changed (refresh or observed response headers).
     UsageChanged,
+    /// Shared artifacts or share host state changed.
+    SharesChanged,
     ExtensionsChanged,
     MemoryCaptureChanged(axome_protocol::memory::MemoryCaptureChangedEvent),
     ExtensionStopped {

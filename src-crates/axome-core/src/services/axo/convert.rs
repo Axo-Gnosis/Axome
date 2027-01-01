@@ -624,9 +624,7 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
                 parent = ancestor.parent_id();
             }
             // Fallback notices written before a retry/branch prompt preserve the edit anchor.
-            Entry::CustomMessage { custom_type, .. }
-                if custom_type == "driver_resume_fallback" =>
-            {
+            Entry::CustomMessage { custom_type, .. } if custom_type == "driver_resume_fallback" => {
                 parent = ancestor.parent_id();
             }
             Entry::Message { .. }
@@ -1517,28 +1515,28 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
     let kind = match &info.kind {
         axo::JobKind::Command {
             command,
-            artifact,
+            output,
             promotion: cause,
             ended_at,
             exit,
             ..
         } => ChatJobKind::Command {
             command: command.clone(),
-            artifact: *artifact,
+            output: *output,
             promotion: promotion(cause),
             ended_at: *ended_at,
             exit: exit.as_ref().map(command_exit),
         },
         axo::JobKind::Script {
             label,
-            artifact,
+            output,
             promotion: cause,
             ended_at,
             exit,
             ..
         } => ChatJobKind::Script {
             label: label.clone(),
-            artifact: *artifact,
+            output: *output,
             promotion: promotion(cause),
             ended_at: *ended_at,
             exit: exit.as_ref().and_then(script_exit),
@@ -2397,7 +2395,7 @@ mod tests {
                 job_id: "bg_1".into(),
                 call_id: "c1".into(),
                 command: "cargo test".into(),
-                artifact: 42,
+                output: 42,
                 started_at: 1,
                 tool: Some("bash".into()),
                 cwd: None,
@@ -2525,7 +2523,7 @@ mod tests {
                 job_id: "bg_1".into(),
                 call_id: "c1".into(),
                 command: "echo hi".into(),
-                artifact: 7,
+                output: 7,
                 started_at: 1,
                 tool: None,
                 cwd: None,
@@ -2840,7 +2838,7 @@ mod tests {
             command: "echo hi".into(),
             tool: "bash".into(),
             cwd: std::path::PathBuf::from("/tmp"),
-            artifact: 7,
+            output: 7,
             promotion: Some(axo::Promotion::Async),
             promoted_at: Some(10),
             ended_at: None,
@@ -2913,7 +2911,7 @@ mod tests {
                     command: "codemode".into(),
                     tool: Some("codemode".into()),
                     cwd: Some(std::path::PathBuf::from("/tmp")),
-                    artifact: 1,
+                    output: 1,
                     call_id: "root_1".into(),
                     promotion: Some(axo::Promotion::Timer),
                     script: true,

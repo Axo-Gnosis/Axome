@@ -50,6 +50,7 @@
   import type { Snippet } from 'svelte'
   import { initDeepLinks } from '$lib/features/machines/deepLink'
   import { initMachines } from '$lib/features/machines/state.svelte'
+  import { initSharingState } from '$lib/features/sharing/state.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/actions'
 
   let { children, closing = false }: { children: Snippet; closing?: boolean } = $props()
@@ -90,6 +91,7 @@
   onMount(() => {
     const native = platform.native
     const cleanupMachines = initMachines()
+    const cleanupSharing = initSharingState()
     const cleanupDeepLinks = native ? initDeepLinks() : undefined
     const cleanupWindowDecorations = initWindowDecorations()
     const cleanupSystemTheme = initSystemColorSchemeListener()
@@ -146,6 +148,7 @@
     return () => {
       disposed = true
       cleanupMachines()
+      cleanupSharing()
       cleanupDeepLinks?.()
       cleanupWindowDecorations()
       cleanupSystemTheme()

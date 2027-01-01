@@ -326,6 +326,7 @@ impl RelayState {
         root_session_id: Option<String>,
         child_meta: Option<ChatChildMeta>,
         session: &axo::Session,
+        artifact_approvals: Vec<axome_protocol::share::ChatArtifactApproval>,
     ) -> Self {
         let is_child = root_session_id.is_some();
         let tools = session.tools();
@@ -431,6 +432,7 @@ impl RelayState {
                 .into_iter()
                 .map(|result| chat_review(&modes, result.call_id, result.mode, result.result))
                 .collect(),
+            artifact_approvals,
             files_revision: 0,
             available_models: convert::live_models(session),
             available_thinking: session
@@ -653,6 +655,7 @@ impl RelayState {
             || self.live.maintenance.is_some()
             || !self.live.questions.is_empty()
             || !self.live.reviews.is_empty()
+            || !self.live.artifact_approvals.is_empty()
             || self.live.jobs.iter().any(|job| job.status.is_active())
     }
 
@@ -660,7 +663,18 @@ impl RelayState {
         // A review can outlive its run, even while a revision is in progress. Only
         // preview that run if we find the reviewed call on this branch. Asks lead.
         let mut review = if self.live.questions.is_empty() {
-            Some(self.live.reviews.first()?)
+            match self.live.reviews.first() {
+                Some(review) => Some(review),
+                None => {
+                    let approval = self.live.artifact_approvals.first()?;
+                    let title = approval.title.trim();
+                    return Some(if title.is_empty() {
+                        "Approve publish".into()
+                    } else {
+                        format!("Approve publish: {title}")
+                    });
+                }
+            }
         } else {
             None
         };
@@ -703,6 +717,7 @@ impl RelayState {
                 .count() as u32
         });
         let pending_reviews = self.live.reviews.len() as u32;
+        let pending_artifact_approvals = self.live.artifact_approvals.len() as u32;
         let mut active_commands = 0;
         let mut active_children = 0;
         for job in self.live.jobs.iter().filter(|job| job.status.is_active()) {
@@ -715,6 +730,7 @@ impl RelayState {
             running,
             pending_questions,
             pending_reviews,
+            pending_artifact_approvals,
             waiting_agent_text: self.waiting_agent_text(),
             active_commands,
             active_children,
@@ -1488,6 +1504,10 @@ impl LiveSession {
                 }
             )
         });
+        let artifact_approvals = service
+            .upgrade()
+            .map(|s| s.share.pending_for_session(&id))
+            .unwrap_or_default();
         let mut initial_state = RelayState::new(
             attach.missed,
             attach.live,
@@ -1496,6 +1516,7 @@ impl LiveSession {
             root_id.clone(),
             child_meta,
             &session,
+            artifact_approvals,
         );
         initial_state.take_projection_change(&session);
         let live = Arc::new(Self {
@@ -1685,6 +1706,7 @@ impl LiveSession {
                                 live.root_id.clone(),
                                 state.child_meta.clone(),
                                 &session,
+                                std::mem::take(&mut state.live.artifact_approvals),
                             );
                             for pending in &mut rebuilt.live.questions {
                                 if let Some(previous) =
@@ -1786,6 +1808,16 @@ impl LiveSession {
         self.state
             .lock()
             .refresh_catalog(&self.session, Some((diagnostics, toolbox)));
+    }
+
+    pub(super) fn set_artifact_approvals(
+        &self,
+        approvals: Vec<axome_protocol::share::ChatArtifactApproval>,
+    ) -> bool {
+        let mut state = self.state.lock();
+        state.live.artifact_approvals = approvals;
+        state.broadcast_live();
+        state.take_projection_change(&self.session)
     }
 
     pub(super) async fn release(&self) {
@@ -1891,10 +1923,10 @@ impl LiveSession {
             .jobs
             .iter()
             .find_map(|job| match &job.kind {
-                ChatJobKind::Command { artifact, .. } | ChatJobKind::Script { artifact, .. }
+                ChatJobKind::Command { output, .. } | ChatJobKind::Script { output, .. }
                     if job.id == job_id =>
                 {
-                    Some(*artifact)
+                    Some(*output)
                 }
                 _ => None,
             })
@@ -2151,10 +2183,12 @@ impl LiveSession {
         }
     }
 
-    /// A question or review is waiting on the user.
+    /// A question, review, or artifact approval is waiting on the user.
     pub(super) fn awaits_user(&self) -> bool {
         let state = self.state.lock();
-        !state.live.questions.is_empty() || !state.live.reviews.is_empty()
+        !state.live.questions.is_empty()
+            || !state.live.reviews.is_empty()
+            || !state.live.artifact_approvals.is_empty()
     }
 
     /// No input is being admitted and neither the mirrored state nor axo's own flag shows

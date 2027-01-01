@@ -121,6 +121,7 @@ impl Fixture {
         axo_ai::testing::serve_scripted(&models, api.clone());
         let db = Arc::new(DatabaseService::new(dir.join("test.db")).unwrap());
         let notes = NotesService::new(Arc::clone(&events));
+        let share = crate::services::share::ShareService::noop(dirs.clone(), Arc::clone(&events));
         let service = AxoService::new(
             db,
             dirs.clone(),
@@ -129,6 +130,7 @@ impl Fixture {
             events,
             notes,
             Arc::new(axome_browser::BrowserService::new()),
+            share,
         );
         // The service's own store, so history listing and the engine see the same sessions.
         let axo = Axo::builder(models.clone(), service.store.clone())
@@ -1054,8 +1056,9 @@ fn list_history_rejects_a_stopped_runtime() {
             axome_protocol::server_config::Supervision::ProcessGroup,
             None,
             Arc::clone(&events),
-            NotesService::new(events),
+            NotesService::new(Arc::clone(&events)),
             Arc::new(axome_browser::BrowserService::new()),
+            crate::services::share::ShareService::noop(crate::HostDirs::under(&dir), events),
         ),
         folder: dir.clone(),
         dir,
@@ -1420,11 +1423,11 @@ async fn links_resolve_loaded_and_unloaded_without_recovery_or_writes() {
     let (events, sink) = fixture.attach_with_sink(&id, "links").await;
     submit_parts(&fixture, &id, &events).await;
     let path = session_path(&fixture, &id);
-    let artifacts = path.with_extension("").join("artifacts");
+    let artifacts = path.with_extension("").join("out");
     std::fs::create_dir_all(&artifacts).unwrap();
     let artifact = artifacts.join("0.bash.fixture.log");
     std::fs::write(&artifact, "Full fixture output\n").unwrap();
-    let urls = ["artifact://0", "local://notes.txt", "skill://greet"];
+    let urls = ["out://0", "local://notes.txt", "skill://greet"];
     let before = std::fs::read(&path).unwrap();
     let files = [
         artifact,
@@ -1440,7 +1443,7 @@ async fn links_resolve_loaded_and_unloaded_without_recovery_or_writes() {
             .resolve_link(&fixture.folder, &id, url.into())
             .await
             .unwrap();
-        let ChatLinkTarget::File { path, is_dir } = &target else {
+        let ChatLinkTarget::File { path, is_dir, .. } = &target else {
             panic!("fixture URL must resolve to a file: {url}");
         };
         assert!(Path::new(path).is_file());
@@ -1994,6 +1997,7 @@ async fn engine_reloads_in_place() {
         Arc::new(|_| Ok(())),
         NotesService::new(Arc::new(|_| Ok(()))),
         Arc::new(axome_browser::BrowserService::new()),
+        crate::services::share::ShareService::noop(dirs.clone(), Arc::new(|_| Ok(()))),
     );
     service.bind_runtime();
     let selectors = |engine: &Engine| {
@@ -2190,7 +2194,7 @@ async fn background_watch_job_live_and_unloaded_and_kill_job() {
         .watch_job(&fixture.folder, &id, "other".into(), Some("bg_1".into()))
         .await
         .unwrap()
-        .expect("unloaded artifact fallback output");
+        .expect("unloaded out fallback output");
     assert!(unloaded_out.done);
     assert!(!unloaded_out.capture_failed);
     for (stream, text) in [
@@ -4627,10 +4631,91 @@ async fn bundled_ui_mockup_skill_resolves_on_closed_session() {
         .await
         .expect("bundled skill link should resolve on a closed session");
     match target {
-        ChatLinkTarget::File { path, is_dir } => {
+        ChatLinkTarget::File {
+            path,
+            is_dir,
+            read_only,
+        } => {
             assert!(!is_dir);
+            assert!(read_only);
             assert!(path.ends_with("skills/ui-mockup/SKILL.md"), "{path}");
         }
         other => panic!("expected File target for skill://ui-mockup, got {other:?}"),
     }
+}
+
+#[test]
+fn chat_artifact_approve_and_decline_reject_closed_session_without_reopening() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("axome-artifact-closed-{}", uuid::Uuid::new_v4()));
+    let folder = dir.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let dirs = crate::HostDirs::under(&dir);
+    std::fs::create_dir_all(&dirs.config).unwrap();
+    std::fs::write(
+        dirs.models_path(),
+        json!({"providers": {"test": {
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "models": [{"id": "m", "input": ["text"]}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let host = crate::Host::new(
+        crate::HostOptions::new(dirs, "test.db"),
+        Arc::new(|_| Ok(())),
+    )
+    .unwrap();
+    {
+        let _entered = runtime.enter();
+        host.axo.bind_runtime();
+    }
+    let folder_str = folder.to_string_lossy().into_owned();
+    let session_id = host
+        .chat_create(
+            folder_str.clone(),
+            "test/m".into(),
+            ChatThinking::Off,
+            ChatServiceTier::Standard,
+        )
+        .unwrap();
+    assert_eq!(host.axo.loaded(), 1);
+    host.chat_close(folder_str.clone(), session_id.clone())
+        .unwrap();
+    assert_eq!(host.axo.loaded(), 0);
+
+    let approve_err = host
+        .chat_artifact_approve(
+            folder_str.clone(),
+            session_id.clone(),
+            "c1".into(),
+            axome_protocol::share::ArtifactApproveInput {
+                custom_slug: None,
+                expiry: axome_protocol::share::ArtifactExpiry::Days30,
+                password: None,
+                auto_approve: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(approve_err, crate::errors::ApiError::NotFound(_)),
+        "got {approve_err:?}"
+    );
+    assert_eq!(host.axo.loaded(), 0);
+
+    let decline_err = host
+        .chat_artifact_decline(folder_str, session_id, "c1".into(), None)
+        .unwrap_err();
+    assert!(
+        matches!(decline_err, crate::errors::ApiError::NotFound(_)),
+        "got {decline_err:?}"
+    );
+    assert_eq!(host.axo.loaded(), 0);
+
+    host.axo.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

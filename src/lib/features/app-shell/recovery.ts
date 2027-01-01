@@ -19,6 +19,7 @@ import { catalogHosts, refreshCatalogs } from '$lib/features/settings/state/cata
 import { refreshSettingsDiagnostics } from '$lib/features/settings/state/diagnostics.svelte'
 import { detectNix } from '$lib/features/settings/state/nix.svelte'
 import { loadDesktopSettings, loadSettings } from '$lib/features/settings/state/settings.svelte'
+import { recoverShares } from '$lib/features/sharing/state.svelte'
 import { loadThemeFile } from '$lib/features/theme/state.svelte'
 import { loadBackgrounds } from '$lib/features/backgrounds/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
@@ -127,7 +128,8 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
       refresh('chats', () => refreshChatLists(host, reason)),
       refresh('projects', () => refreshProjectLists(host, reason)),
       refresh('active work', () => refreshActiveWorkForHost(host, reason)),
-      refresh('memory captures', () => refreshHostCaptures(host))
+      refresh('memory captures', () => refreshHostCaptures(host)),
+      refresh('shares', () => recoverShares(host))
     ]
     if (settings && hostOf(settings) === host) {
       const editing = () => active() && getSettingsLoadFolder(getActiveFolderPath()) === settings

@@ -7,7 +7,7 @@ use axome_client::{parse_id, Client, ClientError, MachineId};
 use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
     machines::{Machine, MachineSource, Membership},
-    pairing::PairLink,
+    pairing::{PairKind, PairLink},
     rpc::WireError,
     settings::MachineSettings,
 };
@@ -63,14 +63,24 @@ pub(crate) async fn pair(
     let link = link
         .parse::<PairLink>()
         .map_err(|_| ApiError::InvalidArgument("Invalid pairing link.".into()))?;
+    if matches!(link.kind, PairKind::Share { .. }) {
+        return Err(WireError::InvalidArgument {
+            message: "This is a share-host pairing link; pair it in Settings → Sharing".into(),
+        });
+    }
+    let join_relays = match &link.kind {
+        PairKind::Join { relays } => Some(relays),
+        PairKind::Direct | PairKind::Share { .. } => None,
+    };
+    let is_join = join_relays.is_some();
     let key = parse_id(&link.id)
         .map_err(|_| ApiError::InvalidArgument("Invalid pairing link.".into()))?;
-    let _edit = if link.join {
+    let _edit = if is_join {
         Some(context.config_edit.lock().await)
     } else {
         None
     };
-    let joining = if link.join {
+    let joining = if is_join {
         let mut guard = context.membership.lock().await;
         if context.config.coordinator() {
             return Err(ApiError::InvalidArgument(
@@ -115,10 +125,10 @@ pub(crate) async fn pair(
         message: error.to_string(),
     };
     let network = context.network.get(context).await.map_err(unavailable)?;
-    if link.join {
+    if let Some(relays) = join_relays {
         context
             .network
-            .invitation_relays(context, &network, link.relays.clone())
+            .invitation_relays(context, &network, relays.clone())
             .await
             .map_err(|_| {
                 ApiError::InvalidArgument("Could not apply the invitation’s relay settings.".into())
@@ -139,7 +149,7 @@ pub(crate) async fn pair(
             .await
         {
             client.close();
-            return Err(if link.join {
+            return Err(if is_join {
                 accepted_failure("machine settings")
             } else {
                 error
@@ -147,7 +157,8 @@ pub(crate) async fn pair(
         }
         route::wake_machine(context, &link.id).await;
         if let Some(mut slot) = joining {
-            membership::join(context, &mut slot, key, client, link.relays.clone())
+            let relays = join_relays.cloned().unwrap_or_default();
+            membership::join(context, &mut slot, key, client, relays)
                 .await
                 .map_err(|_| accepted_failure("membership"))?;
         } else {
@@ -156,7 +167,7 @@ pub(crate) async fn pair(
         Ok(())
     }
     .await;
-    if link.join && result.is_err() {
+    if is_join && result.is_err() {
         // Refresh retries independently. Preserve the original pairing failure.
         let _ = context.network.refresh_relays(context).await;
     }
@@ -192,13 +203,14 @@ async fn pair_with(
                 error.to_string()
             },
         })?;
-    let label = if link.join {
+    let is_join = matches!(link.kind, PairKind::Join { .. });
+    let label = if is_join {
         crate::config::machine_name()
     } else {
         name.to_owned()
     };
     // The other machine answers at once; a stuck one must not hold this RPC.
-    tokio::time::timeout(PAIR_TIMEOUT, client.pair(&link.token, &label, link.join))
+    tokio::time::timeout(PAIR_TIMEOUT, client.pair(&link.token, &label, is_join))
         .await
         .map_err(|_| WireError::HostUnavailable {
             host: link.id.clone(),

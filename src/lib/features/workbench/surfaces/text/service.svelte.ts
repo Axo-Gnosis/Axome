@@ -16,6 +16,7 @@ export type { TextRevealTarget } from './buffers.svelte'
 export interface OpenTextOptions {
   temporary?: boolean
   reveal?: TextRevealTarget | null
+  readOnly?: boolean
 }
 
 let fileSyncListeners: Promise<void> | null = null
@@ -58,7 +59,7 @@ export async function openDiskFile(
   options: OpenTextOptions = {}
 ): Promise<TabId> {
   await ensureTextFileSyncListeners()
-  return openTextFileWithReveal(ownerFolder, { kind: 'disk', path: absolutePath }, options)
+  return openTextFileWithReveal(ownerFolder, { kind: 'disk', path: absolutePath, readOnly: options.readOnly }, options)
 }
 
 export async function openTextSnapshot(

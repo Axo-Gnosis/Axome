@@ -6,6 +6,7 @@
   import { Checkbox } from '$lib/components/ui/checkbox'
   import { Input } from '$lib/components/ui/input'
   import { notify } from '$lib/features/notifications/state.svelte'
+  import { openSharePairLink } from '$lib/features/sharing/actions'
   import { getMachines, machineName } from './state.svelte'
   import { machineNameError, pairCommand, pairForm, pairingFailure, parsePairLink } from './pairing.svelte'
 
@@ -74,7 +75,7 @@
   }
 
   async function pair(): Promise<void> {
-    if (busy || !link || nameError || blocked) return
+    if (busy || !link || link.share || nameError || blocked) return
     busy = true
     error = ''
     const { join } = link
@@ -148,7 +149,24 @@
     <p class="text-sm text-danger" role="alert">Incomplete link. Copy the whole line starting with axome-pair://.</p>
   {/if}
 
-  {#if link}
+  {#if link?.share}
+    <Alert.Root variant="warning">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="m-0 text-sm">This is a share-host link — pair it in <strong>Settings → Sharing</strong>.</p>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          onclick={() => {
+            openSharePairLink(input)
+            reset()
+          }}
+        >
+          Open Sharing
+        </Button>
+      </div>
+    </Alert.Root>
+  {:else if link}
     <div class="flex flex-col gap-3 rounded-lg border border-edge bg-surface p-3">
       <dl class="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-1 text-sm">
         <dt class="text-muted">Machine ID</dt>

@@ -54,13 +54,13 @@ test('parseBashDetails extracts typed exit, durationMs, fullOutput, and job with
     parseBashDetails({
       exit: { type: 'exited', code: 3 },
       durationMs: 1250,
-      fullOutput: 'artifact://full.log',
+      fullOutput: 'out://full.log',
       job: 'bg-1'
     }),
     {
       exit: { type: 'exited', code: 3 },
       durationMs: 1250,
-      fullOutput: 'artifact://full.log',
+      fullOutput: 'out://full.log',
       job: 'bg-1'
     }
   )
@@ -77,10 +77,11 @@ test('parseBashDetails extracts typed exit, durationMs, fullOutput, and job with
   assert.equal(parseBashDetails({ job: '' }).job, null)
   for (const path of [
     '',
-    'artifact://',
+    'out://',
+    'artifact://full.log',
     '/tmp/output.log',
-    'artifact://invalid\npath',
-    'artifact://invalid\u0000path'
+    'out://invalid\npath',
+    'out://invalid\u0000path'
   ]) {
     assert.equal(parseBashDetails({ fullOutput: path }).fullOutput, null)
   }
@@ -98,7 +99,7 @@ test('formatCommandExit formats all exit variants and failure flags', () => {
 })
 
 test('bashOutput preserves literal exit-like lines and reads fullOutput from details', () => {
-  const path = 'artifact://output-with-spaces.log'
+  const path = 'out://output-with-spaces.log'
   const body = Array.from({ length: 19 }, (_, index) => `line ${index + 1}`).join('\n')
   const source = `${body}\nCommand exited with code 7`
   const output = bashOutput(call([text(source)], true, { fullOutput: path, exit: { type: 'exited', code: 7 } }), 12)

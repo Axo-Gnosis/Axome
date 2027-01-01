@@ -468,6 +468,7 @@ fn build_status_bar(
             Focus::Drawer => "Panel",
             Focus::AskCard => "Question",
             Focus::ReviewCard => "Review",
+            Focus::ArtifactCard => "Publish",
         };
         left_items.push((
             palette.focus_pill(format!(" {focus_name} ")),
@@ -668,7 +669,7 @@ mod tests {
                 pending_results: 0,
                 kind: ChatJobKind::Command {
                     command: id.into(),
-                    artifact: 0,
+                    output: 0,
                     promotion: None,
                     ended_at: None,
                     exit: None,

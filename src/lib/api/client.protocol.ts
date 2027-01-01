@@ -59,6 +59,10 @@ export function normalizeWireError(value: unknown, host: string | null = null): 
   switch (value.kind) {
     case 'host_unavailable':
       return { kind: 'hostUnavailable', host: field(value, 'host'), message: field(value, 'message') }
+    case 'share_slug_taken':
+      return { kind: 'shareSlugTaken', slug: field(value, 'slug'), message: field(value, 'message') }
+    case 'share_host_unavailable':
+      return { kind: 'shareHostUnavailable', host: field(value, 'host'), message: field(value, 'message') }
     case 'join_accepted':
       return { kind: 'joinAccepted', message: field(value, 'message') }
     case 'run_launch_rejected':

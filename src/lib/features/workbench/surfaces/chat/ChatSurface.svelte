@@ -80,6 +80,9 @@
   import { selectFile } from '$lib/features/browser/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { ensureNotes, pickNotes } from '$lib/features/notes/state.svelte'
+  import { registerAttachArtifactHandler } from '$lib/features/sharing/actions'
+  import { ensureRemoteShares, getShareHosts, pickArtifacts } from '$lib/features/sharing/state.svelte'
+  import { ARTIFACT_SCHEME } from '$lib/utils/urls'
   import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
   import { toRightPanelView } from '$lib/features/app-shell/sidebar/panelViews'
   import { MessagesSquareIcon, PaperclipIcon } from '@hugeicons/core-free-icons'
@@ -326,8 +329,24 @@
     if (controller.connection === 'detached' || (compact && controller.connection === 'closed')) void reconnect()
   })
 
+  const machineHost = $derived(hostOf(folderPath))
+  const shareHosts = $derived(getShareHosts(machineHost))
+
+  $effect(() => {
+    if (machineHost !== null && !folderGone) ensureRemoteShares(machineHost)
+  })
+
   $effect(() => {
     if (!folderGone) void ensureNotes(folderPath)
+  })
+
+  $effect(() => {
+    if (compact) return
+    return registerAttachArtifactHandler((artifactId, targetHost) => {
+      if (hostOf(folderPath) !== targetHost || !composer) return false
+      composer.insertPart({ type: 'file', path: ARTIFACT_SCHEME + artifactId })
+      return true
+    })
   })
 
   $effect(() => {
@@ -724,6 +743,7 @@
               bind:parts={controller.draft}
               textView
               notes={(query) => pickNotes(folderPath, query)}
+              artifacts={shareHosts.length > 0 ? (q) => pickArtifacts(folderPath, q) : undefined}
               {owner}
               models={available}
               extensions={controller.extensions}

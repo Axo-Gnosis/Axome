@@ -123,6 +123,7 @@ fn preview_file_path(link: ChatLinkTarget) -> Result<PathBuf> {
         ChatLinkTarget::File {
             path,
             is_dir: false,
+            ..
         } => Ok(path.into()),
         _ => bail!("local:// target is not a file"),
     }
@@ -252,6 +253,7 @@ mod tests {
             ChatLinkTarget::File {
                 path: "/scratch".into(),
                 is_dir: true,
+                read_only: false,
             },
         ] {
             assert!(preview_file_path(link).is_err());

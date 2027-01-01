@@ -333,6 +333,11 @@ impl App<'_> {
                     self.state.focus = Focus::ReviewCard;
                 }
             }
+            TranscriptAction::FocusArtifact => {
+                if self.state.artifact_draft.is_some() {
+                    self.state.focus = Focus::ArtifactCard;
+                }
+            }
         }
     }
 
@@ -436,8 +441,23 @@ impl App<'_> {
                 }
                 return;
             }
-            (false, true, KeyCode::Char('d')) if self.state.ask_draft.is_some() => {
-                if let Some(call_id) = self.state.ask_draft.as_ref().map(|d| d.call_id.clone()) {
+            (false, true, KeyCode::Char('p')) => {
+                if self.state.artifact_draft.is_some() {
+                    self.state.focus = Focus::ArtifactCard;
+                    self.state.scroll.scroll_to_bottom();
+                }
+                return;
+            }
+            (false, true, KeyCode::Char('d'))
+                if self.state.ask_draft.is_some() || self.state.artifact_draft.is_some() =>
+            {
+                let decline_artifact = self.state.artifact_draft.is_some()
+                    && (self.state.focus == Focus::ArtifactCard || self.state.ask_draft.is_none());
+                if decline_artifact {
+                    self.decline_artifact_approval().await;
+                } else if let Some(call_id) =
+                    self.state.ask_draft.as_ref().map(|d| d.call_id.clone())
+                {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
@@ -520,6 +540,7 @@ impl App<'_> {
             Focus::Transcript => self.handle_transcript_key(key).await,
             Focus::AskCard => self.handle_ask_key(key).await,
             Focus::ReviewCard => self.handle_review_key(key).await,
+            Focus::ArtifactCard => self.handle_artifact_key(key).await,
             Focus::Drawer => self.handle_drawer_key(key).await,
         }
     }
@@ -534,7 +555,9 @@ impl App<'_> {
                     Focus::Composer
                 }
             }
-            Focus::Drawer | Focus::AskCard | Focus::ReviewCard => Focus::Composer,
+            Focus::Drawer | Focus::AskCard | Focus::ReviewCard | Focus::ArtifactCard => {
+                Focus::Composer
+            }
         };
     }
 
@@ -1087,5 +1110,94 @@ impl App<'_> {
             PlanAccept::Work | PlanAccept::CompactWork => {}
         }
         Ok(())
+    }
+
+    async fn handle_artifact_key(&mut self, key: KeyEvent) {
+        let Some(draft) = self.state.artifact_draft.as_mut() else {
+            self.state.focus = Focus::Composer;
+            return;
+        };
+        if draft.editing_slug {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    draft.editing_slug = false;
+                }
+                _ => {
+                    edit_line_input(&mut draft.custom_slug, key);
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.state.focus = Focus::Composer,
+            KeyCode::Char(' ') if draft.allow_auto_approve => {
+                draft.auto_approve = !draft.auto_approve;
+            }
+            KeyCode::Tab => {
+                draft.cycle_expiry(1);
+            }
+            KeyCode::BackTab => {
+                draft.cycle_expiry(-1);
+            }
+            KeyCode::Char('s') if draft.can_customize_slug => {
+                draft.editing_slug = true;
+            }
+            KeyCode::Enter => {
+                self.submit_artifact_approval().await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn submit_artifact_approval(&mut self) {
+        let Some((call_id, input)) = self
+            .state
+            .artifact_draft
+            .as_ref()
+            .map(|d| (d.call_id.clone(), d.to_input()))
+        else {
+            return;
+        };
+        let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+            return;
+        };
+        if let Err(err) = self
+            .backend
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_artifact_approve(folder, sid, call_id, input).await
+            })
+            .await
+        {
+            self.state
+                .set_toast(format!("Artifact publish failed: {err}"), true);
+        } else {
+            self.state.focus = Focus::Composer;
+        }
+    }
+
+    async fn decline_artifact_approval(&mut self) {
+        let Some(call_id) = self
+            .state
+            .artifact_draft
+            .as_ref()
+            .map(|d| d.call_id.clone())
+        else {
+            return;
+        };
+        let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+            return;
+        };
+        if let Err(err) = self
+            .backend
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_artifact_decline(folder, sid, call_id, None).await
+            })
+            .await
+        {
+            self.state
+                .set_toast(format!("Artifact decline failed: {err}"), true);
+        } else {
+            self.state.focus = Focus::Composer;
+        }
     }
 }

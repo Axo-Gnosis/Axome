@@ -211,6 +211,7 @@ mod tests {
                 running,
                 pending_questions: None,
                 pending_reviews: 0,
+                pending_artifact_approvals: 0,
                 waiting_agent_text: None,
                 active_commands,
                 active_children,

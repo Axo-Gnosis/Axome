@@ -117,21 +117,28 @@ async fn run_connection(
     let client = if local {
         Client::Local
     } else {
-        let paired = match tokio::task::spawn_blocking(move || {
-            crate::auth::is_authorized(&dirs.config, &dirs.data, id, static_keys.as_deref())
+        let is_coordinator = context.config.coordinator();
+        let client = match tokio::task::spawn_blocking(move || {
+            if crate::auth::is_authorized(&dirs.config, &dirs.data, id, static_keys.as_deref()) {
+                Client::Machine { id, paired: true }
+            } else if is_coordinator && crate::auth::is_share_host(&dirs.data, id) {
+                Client::ShareHost { id }
+            } else {
+                Client::Machine { id, paired: false }
+            }
         })
         .await
         {
-            Ok(paired) => paired,
+            Ok(client) => client,
             Err(error) => {
                 tracing::warn!(%error, "authorized key lookup task failed");
-                false
+                Client::Machine { id, paired: false }
             }
         };
-        if !paired {
+        if matches!(client, Client::Machine { paired: false, .. }) {
             tracing::info!(%id, "unpaired client connected; pair it or add this id to authorized keys");
         }
-        Client::Machine { id, paired }
+        client
     };
     let session = Arc::new(Mutex::new(Session::new(client)));
     let mut streams = JoinSet::new();
@@ -236,9 +243,17 @@ async fn process_stream(
         }
     };
     // One pairing gate for every stream; an RPC is checked per request by dispatch.
+    // A ShareHost session may open ONLY `Open::Events` (filtered to MachinesChanged).
     if !matches!(open, Open::Rpc(_)) {
-        let paired = session.lock().await.require_paired();
-        if let Err(error) = paired {
+        let allowed = {
+            let guard = session.lock().await;
+            if matches!(open, Open::Events) && guard.is_share_host() {
+                Ok(())
+            } else {
+                guard.require_paired()
+            }
+        };
+        if let Err(error) = allowed {
             if write_response(&mut send, &Err(error)).await {
                 close_unauthorized(&connection, &mut send).await;
             }

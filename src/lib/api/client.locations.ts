@@ -211,6 +211,7 @@ export function dispatchHostEvent(
     case 'models_changed':
     case 'usage_changed':
     case 'extensions_changed':
+    case 'shares_changed':
       payload = { server: host }
       break
     case 'extension_stopped':

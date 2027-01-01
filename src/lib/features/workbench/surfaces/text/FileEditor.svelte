@@ -76,7 +76,7 @@
   // Metadata identity of the last streamed read; a watcher event that leaves it
   // unchanged (a sibling changed) must not re-stream up to 256 MiB.
   let streamedStatVersion: string | null = null
-  let isReadonly = $derived(snapshot !== null || streamed)
+  let isReadonly = $derived(snapshot !== null || streamed || (target.kind === 'disk' && target.readOnly === true))
   let isUntitled = $derived(target.kind === 'untitled')
 
   let content = $state('')

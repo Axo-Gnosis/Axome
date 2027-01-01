@@ -123,10 +123,22 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     // Every failure from here on must go through `teardown`.
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
     let (sink, global_settings) = events::host_sink(host_events.clone());
+    let share_backend = Arc::new(crate::share::IrohShareBackend::new(
+        options.dirs.clone(),
+        config::machine_name(),
+    ));
     let mut host_options = HostOptions::new(options.dirs, DB_FILE);
     host_options.bun = options.bun;
     host_options.supervision = loaded.supervision;
+    host_options.share_backend =
+        Arc::clone(&share_backend) as Arc<dyn axome_core::services::share::ShareBackend>;
     let host = Arc::new(Host::new(host_options, sink)?);
+    let weak_host = Arc::downgrade(&host);
+    share_backend.bind_hosts_change_notifier(Arc::new(move || {
+        if let Some(host) = weak_host.upgrade() {
+            host.notify_share_hosts_changed();
+        }
+    }));
     // Picks up global settings edits with no window open and logs their diagnostics.
     host.watch_settings_paths(None);
     host.chats_sweep();
@@ -139,7 +151,9 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         config,
         host_events,
         managed,
+        Arc::clone(&share_backend),
     ));
+    share_backend.bind_context(&context);
     tokio::spawn(events::announce_machines(
         Arc::downgrade(&context),
         global_settings,

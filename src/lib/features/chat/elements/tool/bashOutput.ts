@@ -38,8 +38,8 @@ export function parseBashDetails(details: unknown): {
   const fullOutput =
     typeof d.fullOutput === 'string' &&
     pathText(d.fullOutput) &&
-    d.fullOutput.startsWith('artifact://') &&
-    d.fullOutput.length > 'artifact://'.length
+    d.fullOutput.startsWith('out://') &&
+    d.fullOutput.length > 'out://'.length
       ? d.fullOutput
       : null
   const job = typeof d.job === 'string' && d.job.length > 0 ? d.job : null

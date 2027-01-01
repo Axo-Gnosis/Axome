@@ -222,6 +222,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,7 +533,7 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -566,7 +578,7 @@ dependencies = [
 [[package]]
 name = "axo-acp"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
@@ -587,7 +599,7 @@ dependencies = [
 [[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -605,7 +617,7 @@ dependencies = [
 [[package]]
 name = "axo-agy"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -632,7 +644,7 @@ dependencies = [
 [[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -660,7 +672,7 @@ dependencies = [
 [[package]]
 name = "axo-anthropic-auth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -676,7 +688,7 @@ dependencies = [
 [[package]]
 name = "axo-codex"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -695,7 +707,7 @@ dependencies = [
 [[package]]
 name = "axo-extensions"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -723,7 +735,7 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -733,7 +745,7 @@ dependencies = [
 [[package]]
 name = "axo-mcp"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -753,7 +765,7 @@ dependencies = [
 [[package]]
 name = "axo-memory"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -783,7 +795,7 @@ dependencies = [
 [[package]]
 name = "axo-models"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "reqwest",
  "sha2 0.11.1",
@@ -793,7 +805,7 @@ dependencies = [
 [[package]]
 name = "axo-oauth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "axo-ai",
  "base64 0.23.1",
@@ -807,7 +819,7 @@ dependencies = [
 [[package]]
 name = "axo-pi"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -828,7 +840,7 @@ dependencies = [
 [[package]]
 name = "axo-predict"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "anyhow",
  "axo-models",
@@ -844,7 +856,7 @@ dependencies = [
 [[package]]
 name = "axo-steps"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51e9bbb24b0a9b563390c05e10f6c6b06d03d558#51e9bbb24b0a9b563390c05e10f6c6b06d03d558"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=76522d6f2df37d899257eb3cba9d9371db38ab8c#76522d6f2df37d899257eb3cba9d9371db38ab8c"
 dependencies = [
  "async-trait",
  "axo",
@@ -940,16 +952,25 @@ name = "axome-client"
 version = "0.0.0"
 dependencies = [
  "axome-protocol",
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "futures-util",
+ "hex",
  "iroh",
+ "iroh-relay",
+ "parking_lot 0.12.5",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -973,6 +994,7 @@ dependencies = [
  "axome-browser",
  "axome-protocol",
  "base64 0.23.1",
+ "blake3",
  "chrono",
  "futures-util",
  "globset",
@@ -992,7 +1014,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1024,10 +1045,13 @@ name = "axome-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axome-client",
  "axome-core",
  "axome-protocol",
+ "axome-share",
  "axum",
+ "blake3",
  "chrono",
  "clap",
  "futures-util",
@@ -1038,20 +1062,47 @@ dependencies = [
  "ksni",
  "libc",
  "parking_lot 0.12.5",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "axome-share"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "axome-client",
+ "axome-protocol",
+ "axum",
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "clap",
+ "hex",
+ "ipnet",
+ "iroh",
+ "jsonc-parser",
+ "parking_lot 0.12.5",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1232,6 +1283,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -2369,6 +2429,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
+ "subtle",
 ]
 
 [[package]]
@@ -6239,6 +6300,17 @@ dependencies = [
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]

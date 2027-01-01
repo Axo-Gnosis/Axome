@@ -5,6 +5,7 @@ use crate::{
     folders::{require_absolute, FolderOperation},
     machines, membership, pairing,
     session::{unauthorized, Session},
+    share,
 };
 use axome_client::{parse_id, MachineId};
 use axome_core::{errors::ApiError, Host};
@@ -14,6 +15,7 @@ use axome_protocol::{
     pty::{PtyKind, TerminalAction},
     rpc::{Reply, Request, Response, RunStatus, WireError, MAX_WHOLE_FILE_BYTES},
     server_config::{RelayConfig, RelayProbe, ServerConfigView},
+    share::ShareHost,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -109,6 +111,8 @@ enum Authority {
     Paired,
     /// Also a machine that has not paired yet.
     Unpaired,
+    /// Only a registered `axome-share` host syncing coordinator policy.
+    ShareHost,
 }
 
 macro_rules! row_authority {
@@ -120,6 +124,9 @@ macro_rules! row_authority {
     };
     (unpaired) => {
         Authority::Unpaired
+    };
+    (share_host) => {
+        Authority::ShareHost
     };
 }
 
@@ -171,11 +178,29 @@ pub(crate) async fn handle(
     request: Request,
 ) -> Response {
     let authority = authority(&request);
-    if authority != Authority::Unpaired {
+    {
         let session = session.lock().await;
-        session.require_paired()?;
-        if authority == Authority::Local && !session.is_local() {
-            return Err(unauthorized("only available to clients on this computer"));
+        if session.is_share_host() && authority != Authority::ShareHost {
+            return Err(unauthorized(
+                "share host is not permitted to perform this action",
+            ));
+        }
+        match authority {
+            Authority::ShareHost => {
+                if !session.is_share_host() {
+                    return Err(unauthorized("only available to paired share hosts"));
+                }
+            }
+            Authority::Unpaired => {}
+            Authority::Paired => {
+                session.require_paired()?;
+            }
+            Authority::Local => {
+                session.require_paired()?;
+                if !session.is_local() {
+                    return Err(unauthorized("only available to clients on this computer"));
+                }
+            }
         }
     }
     DispatchRuntime {
@@ -225,6 +250,44 @@ impl DispatchRuntime<'_> {
     async fn member_remove(&self, id: String) -> Result<(), WireError> {
         let key = parse_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
         pairing::revoke(self.host, self.context, key, true).await
+    }
+
+    async fn share_publishers_sync(&self) -> Result<Vec<String>, WireError> {
+        let key = self
+            .session
+            .lock()
+            .await
+            .share_host_id()
+            .ok_or_else(|| unauthorized("not a share host"))?;
+        coordinator::share_publishers(self.context, key).await
+    }
+
+    async fn share_host_pair(
+        &self,
+        link: String,
+        name: String,
+        share_with_fleet: bool,
+    ) -> Result<ShareHost, WireError> {
+        share::pair_share_host(self.context, link, name, share_with_fleet).await
+    }
+
+    async fn share_host_remove(&self, id: String) -> Result<(), WireError> {
+        share::remove_share_host(self.context, id).await
+    }
+
+    async fn share_host_set_default(&self, id: String) -> Result<(), WireError> {
+        share::set_default_share_host(self.context, id).await
+    }
+
+    async fn share_artifact_download(
+        &self,
+        host_id: String,
+        id: String,
+        destination: String,
+    ) -> Result<String, WireError> {
+        require_absolute(&destination, "destination")?;
+        self.on_host(move |host| host.share_artifact_download(host_id, id, destination))
+            .await
     }
 
     async fn machines_leave(&self) -> Result<(), WireError> {

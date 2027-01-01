@@ -20,6 +20,7 @@ use axome_protocol::{
     notes::Note,
     session::ChatRow,
     settings::{EffectiveSettings, EffectiveSettingsPayload},
+    share::{ArtifactApproveInput, ArtifactExpiry, ChatArtifactApproval},
 };
 
 /// `Alt+O` global fold cycle matching desktop Axome.
@@ -57,6 +58,7 @@ pub enum Focus {
     Transcript,
     AskCard,
     ReviewCard,
+    ArtifactCard,
     Drawer,
 }
 
@@ -225,6 +227,7 @@ pub enum TranscriptAction {
     ResumeSession(String),
     FocusAsk,
     FocusReview,
+    FocusArtifact,
 }
 
 /// Human-readable display path for a [`ChatFileChange`], matching desktop Axome:
@@ -381,6 +384,74 @@ impl AskDraft {
             }
         }
         out
+    }
+}
+
+/// Draft state for reviewing a pending artifact publish approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactApprovalDraft {
+    pub call_id: String,
+    pub custom_slug: String,
+    pub expiry: ArtifactExpiry,
+    pub auto_approve: bool,
+    pub editing_slug: bool,
+    pub can_customize_slug: bool,
+    pub allow_auto_approve: bool,
+}
+
+impl ArtifactApprovalDraft {
+    pub const EXPIRIES: [ArtifactExpiry; 5] = [
+        ArtifactExpiry::Hours24,
+        ArtifactExpiry::Days7,
+        ArtifactExpiry::Days30,
+        ArtifactExpiry::Days90,
+        ArtifactExpiry::Never,
+    ];
+
+    pub fn from_approval(approval: &ChatArtifactApproval) -> Self {
+        Self {
+            call_id: approval.call_id.clone(),
+            custom_slug: String::new(),
+            expiry: approval.default_expiry,
+            auto_approve: approval.allow_auto_approve && approval.auto_approve_default,
+            editing_slug: false,
+            can_customize_slug: approval.existing_id.is_none(),
+            allow_auto_approve: approval.allow_auto_approve,
+        }
+    }
+
+    pub fn cycle_expiry(&mut self, delta: isize) {
+        let len = Self::EXPIRIES.len() as isize;
+        let idx = Self::EXPIRIES
+            .iter()
+            .position(|e| *e == self.expiry)
+            .unwrap_or(0) as isize;
+        self.expiry = Self::EXPIRIES[(idx + delta).rem_euclid(len) as usize];
+    }
+
+    pub fn expiry_label(expiry: ArtifactExpiry) -> &'static str {
+        match expiry {
+            ArtifactExpiry::Hours24 => "24h",
+            ArtifactExpiry::Days7 => "7d",
+            ArtifactExpiry::Days30 => "30d",
+            ArtifactExpiry::Days90 => "90d",
+            ArtifactExpiry::Never => "Never",
+        }
+    }
+
+    pub fn to_input(&self) -> ArtifactApproveInput {
+        let custom_slug = if self.can_customize_slug {
+            let trimmed = self.custom_slug.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            None
+        };
+        ArtifactApproveInput {
+            custom_slug,
+            expiry: self.expiry,
+            password: None,
+            auto_approve: self.allow_auto_approve && self.auto_approve,
+        }
     }
 }
 
@@ -879,6 +950,7 @@ pub struct AppState {
 
     pub ask_draft: Option<AskDraft>,
     pub review_draft: Option<ReviewDraft>,
+    pub artifact_draft: Option<ArtifactApprovalDraft>,
 
     pub run_started_at: Option<Instant>,
     pub last_esc_at: Option<Instant>,
@@ -929,6 +1001,7 @@ impl AppState {
             drawer: DrawerState::default(),
             ask_draft: None,
             review_draft: None,
+            artifact_draft: None,
             run_started_at: None,
             last_esc_at: None,
             tick: 0,
@@ -1189,6 +1262,7 @@ impl AppState {
         self.last_esc_at = None;
         self.ask_draft = None;
         self.review_draft = None;
+        self.artifact_draft = None;
         self.local_files = None;
         self.plan_preview = None;
         self.memory_captures.clear();
@@ -1197,14 +1271,14 @@ impl AppState {
         self.drawer.reset_selection();
         if matches!(
             self.focus,
-            Focus::AskCard | Focus::ReviewCard | Focus::Transcript
+            Focus::AskCard | Focus::ReviewCard | Focus::ArtifactCard | Focus::Transcript
         ) {
             self.focus = Focus::Composer;
         }
     }
 
     /// Applies one incoming [`ChatEvent`] to `self.chat`, synchronizes derived
-    /// drafts (`ask_draft`, `review_draft`, run timer) and reports what it replaced.
+    /// drafts (`ask_draft`, `review_draft`, `artifact_draft`, run timer) and reports what it replaced.
     pub(crate) fn apply_chat_event(&mut self, event: ChatEvent) -> ChatInvalidation {
         let sync_live = matches!(event, ChatEvent::Snapshot { .. } | ChatEvent::Live { .. });
         match event {
@@ -1285,6 +1359,7 @@ impl AppState {
         let Some(chat) = self.chat.as_ref() else {
             self.ask_draft = None;
             self.review_draft = None;
+            self.artifact_draft = None;
             return;
         };
 
@@ -1314,6 +1389,21 @@ impl AppState {
         } else {
             self.review_draft = None;
             if self.focus == Focus::ReviewCard {
+                self.focus = Focus::Composer;
+            }
+        }
+
+        if let Some(first_a) = chat.live.artifact_approvals.first() {
+            if self
+                .artifact_draft
+                .as_ref()
+                .is_none_or(|d| d.call_id != first_a.call_id)
+            {
+                self.artifact_draft = Some(ArtifactApprovalDraft::from_approval(first_a));
+            }
+        } else {
+            self.artifact_draft = None;
+            if self.focus == Focus::ArtifactCard {
                 self.focus = Focus::Composer;
             }
         }
@@ -1702,6 +1792,7 @@ pub(crate) fn test_chat() -> ChatState {
             },
             jobs: vec![],
             reviews: vec![],
+            artifact_approvals: vec![],
             files_revision: 0,
             available_models: vec![],
             available_thinking: vec![ChatThinking::Medium],
@@ -1730,6 +1821,30 @@ pub(crate) fn test_chat() -> ChatState {
             can_side: true,
             can_steer_mid_turn: false,
         },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_artifact_approval(call_id: &str) -> ChatArtifactApproval {
+    use axome_protocol::share::{ArtifactAuditReport, ArtifactCsp};
+
+    ChatArtifactApproval {
+        call_id: call_id.into(),
+        host_id: "h1".into(),
+        host_name: "Personal".into(),
+        base_domain: "share.example".into(),
+        existing_id: None,
+        next_version: 1,
+        title: "Report".into(),
+        suggested_random_id: "abc123".into(),
+        default_expiry: ArtifactExpiry::Days30,
+        csp: ArtifactCsp::SelfContained,
+        spa_fallback: false,
+        files: vec![],
+        total_bytes: 0,
+        audit: ArtifactAuditReport::default(),
+        allow_auto_approve: false,
+        auto_approve_default: false,
     }
 }
 
@@ -2474,5 +2589,82 @@ mod tests {
             Some("Forking is not supported by this session.")
         );
         assert_eq!(state.latest_fork_target(), None);
+    }
+
+    #[test]
+    fn artifact_approval_draft_syncs_preserves_edits_and_clears_focus() {
+        let approval =
+            |call_id: &str,
+             existing_id: Option<&str>,
+             allow_auto: bool,
+             default_auto: bool,
+             default_expiry: ArtifactExpiry| ChatArtifactApproval {
+                existing_id: existing_id.map(str::to_owned),
+                default_expiry,
+                total_bytes: 2048,
+                allow_auto_approve: allow_auto,
+                auto_approve_default: default_auto,
+                ..test_artifact_approval(call_id)
+            };
+
+        let mut state = AppState::new(String::new());
+        let mut chat = test_chat();
+        let first = approval("a1", None, true, false, ArtifactExpiry::Days30);
+        chat.live.artifact_approvals = vec![first];
+        state.install_chat(Box::new(chat));
+
+        let draft = state.artifact_draft.as_mut().unwrap();
+        assert_eq!(draft.call_id, "a1");
+        assert_eq!(draft.expiry, ArtifactExpiry::Days30);
+        assert!(!draft.auto_approve);
+        assert!(draft.can_customize_slug);
+        assert!(draft.allow_auto_approve);
+        draft.custom_slug = "  my-report  ".into();
+        draft.auto_approve = true;
+        draft.cycle_expiry(1);
+        assert_eq!(draft.expiry, ArtifactExpiry::Days90);
+
+        let input = draft.to_input();
+        assert_eq!(input.custom_slug.as_deref(), Some("my-report"));
+        assert_eq!(input.expiry, ArtifactExpiry::Days90);
+        assert!(input.auto_approve);
+        assert!(input.password.is_none());
+
+        // Same call_id preserves user edits across live updates.
+        let mut live = state.chat.as_ref().unwrap().live.clone();
+        live.running = !live.running;
+        state.apply_chat_event(ChatEvent::Live {
+            live: Box::new(live.clone()),
+        });
+        assert_eq!(
+            state.artifact_draft.as_ref().unwrap().custom_slug,
+            "  my-report  "
+        );
+        state.focus = Focus::ArtifactCard;
+
+        // New call_id replaces draft and respects allow_auto_approve=false + existing_id.
+        let second = approval("a2", Some("existing"), false, true, ArtifactExpiry::Hours24);
+        live.artifact_approvals = vec![second];
+        state.apply_chat_event(ChatEvent::Live {
+            live: Box::new(live.clone()),
+        });
+        let draft = state.artifact_draft.as_ref().unwrap();
+        assert_eq!(draft.call_id, "a2");
+        assert!(draft.custom_slug.is_empty());
+        assert_eq!(draft.expiry, ArtifactExpiry::Hours24);
+        assert!(!draft.auto_approve);
+        assert!(!draft.can_customize_slug);
+        assert!(!draft.allow_auto_approve);
+        let input = draft.to_input();
+        assert_eq!(input.custom_slug, None);
+        assert!(!input.auto_approve);
+
+        // Disappearing approval clears draft and restores composer focus.
+        live.artifact_approvals.clear();
+        state.apply_chat_event(ChatEvent::Live {
+            live: Box::new(live),
+        });
+        assert!(state.artifact_draft.is_none());
+        assert_eq!(state.focus, Focus::Composer);
     }
 }

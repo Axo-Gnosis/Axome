@@ -38,12 +38,12 @@ libc = "0.2"
 notify = "6"
 ignore = "0.4"
 globset = "0.4"
-thiserror = "2"
 trash = "5"
 portable-pty = "0.9"
 refinery = { version = "0.8", default-features = false, features = ["rusqlite"] }
 which = "8"
 sha2.workspace = true
+blake3.workspace = true
 base64.workspace = true
 jsonschema.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }

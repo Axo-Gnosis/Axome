@@ -1,5 +1,5 @@
 import type { ChatCommand, ChatPart } from '$lib/types/backend'
-import { NOTE_SCHEME, parseNoteUrl } from '$lib/utils/urls'
+import { ARTIFACT_SCHEME, NOTE_SCHEME, parseSchemeRef } from '$lib/utils/urls'
 
 /** Whether a message has something to send: non-blank text or any chip. */
 export function hasContent(parts: ChatPart[]): boolean {
@@ -97,9 +97,19 @@ export function partLabel(part: ChatPart): string {
   }
 }
 
+function schemeRef(part: ChatPart, scheme: 'note' | 'artifact'): string | null {
+  const prefix = scheme === 'note' ? NOTE_SCHEME : ARTIFACT_SCHEME
+  if (part.type !== 'file' || !part.path.startsWith(prefix)) return null
+  const url = parseSchemeRef(part.path, scheme)
+  return url?.rest === null ? url.id : null
+}
+
 /** The note a `note://<id>` file part points at; null for any other part, or a file stored in a note. */
 export function noteRef(part: ChatPart): string | null {
-  if (part.type !== 'file' || !part.path.startsWith(NOTE_SCHEME)) return null
-  const url = parseNoteUrl(part.path)
-  return url?.name === null ? url.id : null
+  return schemeRef(part, 'note')
+}
+
+/** The artifact an `artifact://<id>` file part points at; null for any other part, or a cached file inside an artifact. */
+export function artifactRef(part: ChatPart): string | null {
+  return schemeRef(part, 'artifact')
 }

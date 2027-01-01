@@ -7,8 +7,8 @@ use crate::{
 };
 use axome_protocol::settings::{
     EffectiveSettingsPayload, FormattingSettings, MachineSettings, MemorySettings, NixSettings,
-    PredictSettings, SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord,
-    TypographySettings, WindowSettings,
+    PredictSettings, SettingsFileResult, SettingsLayerKind, SettingsPayload, ShareSettings,
+    ShellConfigRecord, TypographySettings, WindowSettings,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ impl Host {
             formatting: resolved.settings.formatting,
             lsp: resolved.settings.lsp,
             shell: resolved.settings.shell,
+            sharing: resolved.settings.sharing,
         })
     }
 
@@ -100,51 +101,51 @@ impl Host {
         })
     }
 
+    fn settings_replace_global_section<T: serde::Serialize>(
+        &self,
+        section: &str,
+        settings: T,
+    ) -> Result<T, ApiError> {
+        let value = serde_json::to_value(&settings)
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        self.settings_update_global_section(section, |_| Ok(value))?;
+        Ok(settings)
+    }
+
     pub fn settings_set_window(
         &self,
         settings: WindowSettings,
     ) -> Result<WindowSettings, ApiError> {
-        let value = serde_json::to_value(&settings)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("window", |_| Ok(value))?;
-        Ok(settings)
+        self.settings_replace_global_section("window", settings)
     }
 
     pub fn settings_set_typography(
         &self,
         settings: TypographySettings,
     ) -> Result<TypographySettings, ApiError> {
-        let value = serde_json::to_value(&settings)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("typography", |_| Ok(value))?;
-        Ok(settings)
+        self.settings_replace_global_section("typography", settings)
     }
 
     pub fn settings_set_nix(&self, settings: NixSettings) -> Result<NixSettings, ApiError> {
-        let value = serde_json::to_value(&settings)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("nix", |_| Ok(value))?;
-        Ok(settings)
+        self.settings_replace_global_section("nix", settings)
     }
 
     pub fn settings_set_memory(
         &self,
         settings: MemorySettings,
     ) -> Result<MemorySettings, ApiError> {
-        let value = serde_json::to_value(&settings)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("memory", |_| Ok(value))?;
-        Ok(settings)
+        self.settings_replace_global_section("memory", settings)
     }
 
     pub fn settings_set_predict(
         &self,
         settings: PredictSettings,
     ) -> Result<PredictSettings, ApiError> {
-        let value = serde_json::to_value(&settings)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("predict", |_| Ok(value))?;
-        Ok(settings)
+        self.settings_replace_global_section("predict", settings)
+    }
+
+    pub fn settings_set_sharing(&self, settings: ShareSettings) -> Result<ShareSettings, ApiError> {
+        self.settings_replace_global_section("sharing", settings)
     }
 
     pub fn settings_set_shell_config(
@@ -166,10 +167,7 @@ impl Host {
         &self,
         formatting: FormattingSettings,
     ) -> Result<FormattingSettings, ApiError> {
-        let value = serde_json::to_value(&formatting)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        self.settings_update_global_section("formatting", |_| Ok(value))?;
-        Ok(formatting)
+        self.settings_replace_global_section("formatting", formatting)
     }
 
     pub fn settings_paths_watched(&self, folder_path: &Path) -> bool {

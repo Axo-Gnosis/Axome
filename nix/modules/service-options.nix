@@ -7,32 +7,61 @@ let
     // {
       description = "absolute path outside the Nix store";
     };
-  relay = types.submodule {
-    options = {
-      url = mkOption {
-        type = types.str;
-        example = "https://relay.example.org";
-        description = "HTTP or HTTPS URL of the iroh relay.";
-      };
-      tokenFile = mkOption {
-        type = types.nullOr secretPath;
-        default = null;
-        description = "Absolute path to the relay token file, outside the Nix store.";
-      };
-      pin = mkOption {
-        type = types.nullOr (types.strMatching "[0-9a-fA-F:]{64,95}");
-        default = null;
-        description = "SHA-256 hash of the relay's DER certificate, in hex. Required for self-signed certificates.";
-      };
-      quicPort = mkOption {
-        type = types.nullOr types.port;
-        default = null;
-        description = "QUIC address discovery port (default 7842, ignored for HTTP).";
+  mkRelaySubmodule =
+    {
+      urlDescription ? "HTTP or HTTPS URL of the iroh relay.",
+      tokenFileDescription ? "Absolute path to the relay token file, outside the Nix store.",
+      pinDescription ? "SHA-256 hash of the relay's DER certificate, in hex. Required for self-signed certificates.",
+    }:
+    types.submodule {
+      options = {
+        url = mkOption {
+          type = types.str;
+          example = "https://relay.example.org";
+          description = urlDescription;
+        };
+        tokenFile = mkOption {
+          type = types.nullOr secretPath;
+          default = null;
+          description = tokenFileDescription;
+        };
+        pin = mkOption {
+          type = types.nullOr (types.strMatching "[0-9a-fA-F:]{64,95}");
+          default = null;
+          description = pinDescription;
+        };
+        quicPort = mkOption {
+          type = types.nullOr types.port;
+          default = null;
+          description = "QUIC address discovery port (default 7842, ignored for HTTP).";
+        };
       };
     };
-  };
+  relay = mkRelaySubmodule { };
+  cleanRelays = map (lib.filterAttrs (_: value: value != null));
+  networkToConfig =
+    {
+      authorizedKeysName ? "axome-authorized-keys",
+    }:
+    cfg:
+    optionalAttrs (cfg.relays != [ ]) {
+      relays = cleanRelays cfg.relays;
+    }
+    // optionalAttrs (cfg.advertiseAddress != null) { inherit (cfg) advertiseAddress; }
+    // optionalAttrs (cfg.authorizedKeys != [ ]) {
+      authorizedKeysFile = toString (
+        pkgs.writeText authorizedKeysName (lib.concatMapStrings (key: "${key}\n") cfg.authorizedKeys)
+      );
+    };
 in
 {
+  inherit
+    secretPath
+    mkRelaySubmodule
+    relay
+    cleanRelays
+    networkToConfig
+    ;
   # Home Manager links this file to `server.pem` instead of writing it to `server.jsonc`, so
   # identity-only users keep an app-writable config. Hence not part of `options`.
   identityFile = mkOption {
@@ -107,17 +136,9 @@ in
 
   toConfig =
     cfg:
-    optionalAttrs (cfg.relays != [ ]) {
-      relays = map (lib.filterAttrs (_: value: value != null)) cfg.relays;
-    }
+    networkToConfig { } cfg
     // optionalAttrs cfg.portMapping { portMapping = true; }
     // optionalAttrs cfg.coordinator { coordinator = true; }
-    // optionalAttrs (cfg.advertiseAddress != null) { inherit (cfg) advertiseAddress; }
-    // optionalAttrs (cfg.authorizedKeys != [ ]) {
-      authorizedKeysFile = toString (
-        pkgs.writeText "axome-authorized-keys" (lib.concatMapStrings (key: "${key}\n") cfg.authorizedKeys)
-      );
-    }
     // optionalAttrs cfg.web.enable {
       web = {
         inherit (cfg.web) listen;

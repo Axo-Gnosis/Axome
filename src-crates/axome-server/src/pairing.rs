@@ -6,30 +6,15 @@ use crate::{
     coordinator,
     session::{unauthorized, Session},
 };
-use axome_client::MachineId;
+use axome_client::{peer_auth, MachineId};
 use axome_core::{errors::ApiError, Host};
-use axome_protocol::{pairing::PairLink, rpc::WireError, server_config::SharedRelay};
-use chrono::Utc;
-use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
-    sync::Arc,
+use axome_protocol::{
+    pairing::{PairKind, PairLink},
+    rpc::WireError,
+    server_config::SharedRelay,
 };
+use std::{io, path::Path, sync::Arc};
 use tokio::sync::Mutex;
-use uuid::Uuid;
-
-const PAIRING_TOKEN: &str = "pairing-token";
-const TOKEN_LIFETIME_SECONDS: i64 = 10 * 60;
-
-#[derive(Serialize, Deserialize)]
-struct PendingToken {
-    token: String,
-    expires_at: i64,
-    join: bool,
-}
 
 /// Issues a fresh pairing link for this machine, replacing any unused one.
 pub(crate) async fn create(
@@ -96,12 +81,16 @@ fn issue(
         );
     }
     let token = write_token(config_dir, join)?;
+    let kind = if join {
+        PairKind::Join { relays }
+    } else {
+        PairKind::Direct
+    };
     Ok(PairLink {
         id: id.to_string(),
         token,
-        join,
+        kind,
         addresses,
-        relays,
     }
     .to_string())
 }
@@ -141,9 +130,11 @@ pub(crate) async fn accept(
         if !join && auth::directly_authorized(&dirs.config, id, extra.as_deref()) {
             return Ok(true);
         }
-        let valid = consume_token(&dirs.config, &token, join).map_err(|error| WireError::Io {
-            message: format!("consume pairing token: {error}"),
-        })?;
+        let valid = peer_auth::consume_pairing_token(&dirs.config, &token, join)
+            .map_err(|error| WireError::Io {
+                message: format!("consume pairing token: {error}"),
+            })?
+            .is_some();
         if !valid {
             return Ok(false);
         }
@@ -214,7 +205,7 @@ pub(crate) async fn revoke(
             .config
             .authorized_keys_file
             .as_deref()
-            .is_some_and(|path| auth::file_contains_id(path, key))
+            .is_some_and(|path| peer_auth::file_contains_id(path, key))
         {
             return Err(ApiError::InvalidArgument(
                 "declared in configuration".into(),
@@ -247,47 +238,5 @@ pub(crate) async fn revoke(
 }
 
 pub fn write_token(config_dir: &Path, join: bool) -> io::Result<String> {
-    fs::create_dir_all(config_dir)?;
-    let token = Uuid::new_v4().simple().to_string();
-    let pending = PendingToken {
-        token: token.clone(),
-        join,
-        expires_at: Utc::now().timestamp() + TOKEN_LIFETIME_SECONDS,
-    };
-    let contents = serde_json::to_vec(&pending).map_err(io::Error::other)?;
-    let path = config_dir.join(PAIRING_TOKEN);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    file.write_all(&contents)?;
-    file.sync_all()?;
-    Ok(token)
-}
-
-fn consume_token(config_dir: &Path, presented: &str, join: bool) -> io::Result<bool> {
-    let path = config_dir.join(PAIRING_TOKEN);
-    let contents = match fs::read(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let pending: PendingToken = match serde_json::from_slice(&contents) {
-        Ok(pending) => pending,
-        Err(_) => return Ok(false),
-    };
-    if Utc::now().timestamp() >= pending.expires_at
-        || presented != pending.token
-        || join != pending.join
-    {
-        return Ok(false);
-    }
-    fs::remove_file(path)?;
-    // No grant has committed yet. Refuse to grant access if a power loss
-    // could restore the invitation after it has been used.
-    coordinator::sync_dir(config_dir)?;
-    Ok(true)
+    peer_auth::write_pairing_token(config_dir, join)
 }

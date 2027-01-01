@@ -13,6 +13,8 @@
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import { AskDocument, AskSummary } from '../ask'
+  import { ArtifactCard, ArtifactSummary } from '../artifact'
+  import { isArtifactPublishArgs } from '../artifact/artifactCall'
   import BashCommand from '../tool/BashCommand.svelte'
   import BashOutput from '../tool/BashOutput.svelte'
   import BrowserOutput from '../tool/BrowserOutput.svelte'
@@ -78,6 +80,12 @@
       ? (controller.state?.live.questions.find((questions) => questions.callId === call.callId) ?? null)
       : null
   )
+  const pendingArtifact = $derived(
+    !header.blocked && call.name === 'artifact'
+      ? (controller.state?.live.artifactApprovals.find((item) => item.callId === call.callId) ?? null)
+      : null
+  )
+  const isArtifactPublish = $derived(call.name === 'artifact' && isArtifactPublishArgs(call.arguments))
   const failed = $derived(call.status === 'error')
   const liveCodemode = $derived(call.name === 'codemode' && (call.status === 'writing' || call.status === 'running'))
   // Bulk expansion opens calls; foreground codemode auto-opens while live unless manually toggled.
@@ -104,7 +112,8 @@
       'search_docs',
       'browser',
       'memory_search',
-      'note'
+      'note',
+      'artifact'
     ].includes(call.name)
   )
   const hasBody = $derived(
@@ -216,6 +225,10 @@
 {:else if !header.blocked && call.name === 'ask' && call.status !== 'running' && call.status !== 'writing'}
   <AskSummary {call} {folderPath} {sessionId} />
   {@render fileOutput()}
+{:else if pendingArtifact}
+  <ArtifactCard pending={pendingArtifact} {call} {controller} {folderPath} {sessionId} />
+{:else if !header.blocked && isArtifactPublish && call.status !== 'running' && call.status !== 'writing'}
+  <ArtifactSummary {call} {controller} {folderPath} {sessionId} />
 {:else}
   <RailRow
     icon={header.icon}

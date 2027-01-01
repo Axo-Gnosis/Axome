@@ -50,15 +50,7 @@ impl Client {
     }
 
     pub fn route(&self) -> Option<MachineRoute> {
-        let paths = self.connection.paths();
-        let path = paths.iter().find(|path| path.is_selected())?;
-        if path.is_relay() {
-            Some(MachineRoute::Relay)
-        } else if path.is_ip() {
-            Some(MachineRoute::Direct)
-        } else {
-            None
-        }
+        crate::transport::connection_route(&self.connection)
     }
 
     pub async fn route_changed(&self) {

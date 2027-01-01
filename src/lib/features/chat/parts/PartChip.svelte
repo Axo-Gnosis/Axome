@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { File01Icon, NoteIcon } from '@hugeicons/core-free-icons'
+  import { File01Icon, Layers01Icon, NoteIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import { Button } from '$lib/components/ui/button'
@@ -11,8 +11,10 @@
   import { loadPartAsset } from '$lib/features/workbench/links/sessionAsset'
   import { imageMime, isImagePart } from './image'
   import { openPart } from './open'
-  import { noteRef, partLabel, partRef } from './parts'
+  import { artifactRef, noteRef, partLabel, partRef } from './parts'
   import { ensureNotes, getNote, hasNotesList } from '$lib/features/notes/state.svelte'
+  import { ensureRemoteShares, findSharedArtifact } from '$lib/features/sharing/state.svelte'
+  import { hostOf } from '$lib/utils/location'
 
   let {
     part,
@@ -28,19 +30,25 @@
   } = $props()
   let thumbnail = $state<string | null>(null)
   let imageError = $state(false)
+  const machineHost = $derived(hostOf(owner.folderPath))
   const note = $derived(noteRef(part))
+  const artifact = $derived(artifactRef(part))
   const label = $derived(
-    note === null
-      ? displayLocation(partLabel(part))
-      : (getNote(owner.folderPath, note)?.title ?? (hasNotesList(owner.folderPath) ? 'Deleted note' : 'Note'))
+    note !== null
+      ? (getNote(owner.folderPath, note)?.title ?? (hasNotesList(owner.folderPath) ? 'Deleted note' : 'Note'))
+      : artifact !== null
+        ? (findSharedArtifact(artifact, undefined, machineHost)?.title ?? artifact)
+        : displayLocation(partLabel(part))
   )
-  // A note's title is a sentence: cut it short in the text flow; the tooltip keeps all of it.
-  const NOTE_LABEL_MAX = 28
+  // A note's or artifact's title is a sentence: cut it short in the text flow; the tooltip keeps all of it.
+  const CHIP_LABEL_MAX = 28
   const text = $derived(
-    note !== null && label.length > NOTE_LABEL_MAX ? label.slice(0, NOTE_LABEL_MAX).trimEnd() + '…' : label
+    (note !== null || artifact !== null) && label.length > CHIP_LABEL_MAX
+      ? label.slice(0, CHIP_LABEL_MAX).trimEnd() + '…'
+      : label
   )
   // Every part that names a file takes the file tree's icon; a paste keeps the generic one.
-  const fileName = $derived(note === null ? partRef(part) : null)
+  const fileName = $derived(note === null && artifact === null ? partRef(part) : null)
   const lines = $derived(part.type === 'paste' ? part.text.split('\n').length : 0)
   const chipClass = cn(chipVariants(), 'in-data-selected:bg-selection in-data-selected:text-bright')
   const inlineThumbnail = $derived(
@@ -51,6 +59,10 @@
 
   $effect(() => {
     if (note !== null) void ensureNotes(owner.folderPath)
+  })
+
+  $effect(() => {
+    if (artifact !== null && machineHost !== null) ensureRemoteShares(machineHost)
   })
 
   $effect(() => {
@@ -93,6 +105,8 @@
     />
   {:else if note !== null}
     <Icon icon={NoteIcon} size={12} class="me-1 inline-block align-middle" />
+  {:else if artifact !== null}
+    <Icon icon={Layers01Icon} size={12} class="me-1 inline-block align-middle" />
   {:else if fileName !== null}
     <FileIcon
       filename={fileName}

@@ -701,7 +701,7 @@ export type ChatJobKind =
   | {
       kind: 'command'
       command: string
-      artifact: number
+      output: number
       promotion: ChatPromotion | null
       endedAt: number | null
       exit: ChatCommandExit | null
@@ -709,7 +709,7 @@ export type ChatJobKind =
   | {
       kind: 'script'
       label: string
-      artifact: number
+      output: number
       promotion: ChatPromotion | null
       endedAt: number | null
       exit: ChatCommandExit | null
@@ -766,6 +766,7 @@ export interface ChatLiveSummary {
   pendingQuestions: number | null
   waitingAgentText: string | null
   pendingReviews: number
+  pendingArtifactApprovals: number
   activeCommands: number
   activeChildren: number
 }
@@ -849,6 +850,8 @@ export interface ChatLive {
   stats: ChatStats
   /** Mode results awaiting review. */
   reviews: ChatReview[]
+  /** Artifact publishes awaiting user approval. */
+  artifactApprovals: ChatArtifactApproval[]
   /** Bumped when a file change is journaled in this session or a descendant. */
   filesRevision: number
   /** The driver's own model list; empty unless the session runs on a driver. */
@@ -1045,7 +1048,9 @@ export interface ChatForkInfo {
 }
 
 export type ChatLinkTarget =
-  { kind: 'file'; path: string; isDir: boolean } | { kind: 'virtual'; text: string } | { kind: 'unhandled' }
+  | { kind: 'file'; path: string; isDir: boolean; readOnly?: boolean }
+  | { kind: 'virtual'; text: string }
+  | { kind: 'unhandled' }
 
 /** A snapshot blob and the session whose store holds it. */
 export interface ChatBlob {
@@ -1643,6 +1648,7 @@ interface EffectiveSettings {
   axo: AxoSettings
   memory: MemorySettings
   predict: PredictSettings
+  sharing: ShareSettings
   window: WindowSettings
   typography: TypographySettings
   nix: NixSettings
@@ -1692,6 +1698,7 @@ export interface SettingsPayload {
   axo: AxoSettings
   memory: MemorySettings
   predict: PredictSettings
+  sharing: ShareSettings
   window: WindowSettings
   typography: TypographySettings
   nix: NixSettings
@@ -2416,4 +2423,154 @@ export interface BrowserPresentedEvent {
   title: string
   displayUrl?: string | null
   sessionId?: string | null
+}
+
+// --- Sharing & Published Artifacts ---
+
+export type ShareHostSource = 'direct' | 'coordinator'
+
+export interface ShareHostLimits {
+  maxArtifactBytes: number
+  maxFilesPerArtifact: number
+  maxTotalBytes: number
+  maxVersionsPerArtifact: number | null
+  allowNeverExpire: boolean
+}
+
+export interface ShareHost {
+  id: string
+  name: string
+  baseDomain: string
+  addresses: string[]
+  source: ShareHostSource
+  isDefault: boolean
+}
+
+export interface ShareHostStatus {
+  id: string
+  connected: boolean
+  route: MachineRoute | null
+  error: string | null
+  activeArtifacts: number
+  usedBytes: number
+  limits: ShareHostLimits | null
+}
+
+export type ArtifactCsp =
+  { kind: 'selfContained' } | { kind: 'external'; connectSrc: string[]; imgSrc: string[]; scriptSrc: string[] }
+
+export type ArtifactExpiry = 'hours24' | 'days7' | 'days30' | 'days90' | 'never'
+
+export interface ArtifactFileEntry {
+  path: string
+  blake3: string
+  size: number
+  contentType: string
+  isEntry: boolean
+}
+
+export interface ArtifactVersionInfo {
+  version: number
+  note: string | null
+  totalBytes: number
+  deltaBytes: number
+  fileCount: number
+  createdAt: string
+}
+
+export interface ArtifactSummary {
+  hostId: string
+  id: string
+  title: string
+  url: string
+  customSlug: boolean
+  csp: ArtifactCsp
+  passwordProtected: boolean
+  activeVersion: number
+  totalBytes: number
+  fileCount: number
+  project: string | null
+  publisherMachine: string
+  sourceSessionId: string | null
+  createdAt: string
+  updatedAt: string
+  expiresAt: string | null
+  expiry: ArtifactExpiry
+}
+
+export interface ArtifactDetail {
+  summary: ArtifactSummary
+  spaFallback: boolean
+  files: ArtifactFileEntry[]
+  versions: ArtifactVersionInfo[]
+  retentionLimit: number | null
+}
+
+export type ArtifactAuditSeverity = 'warning' | 'block'
+
+export interface ArtifactAuditFinding {
+  severity: ArtifactAuditSeverity
+  kind: string
+  path: string
+  detail: string
+}
+
+export interface ArtifactAuditReport {
+  findings: ArtifactAuditFinding[]
+  scrubbedPaths: number
+  hasEscalation: boolean
+  escalationReasons: string[]
+}
+
+export interface ChatArtifactApproval {
+  callId: string
+  hostId: string
+  hostName: string
+  baseDomain: string
+  existingId: string | null
+  nextVersion: number
+  title: string
+  suggestedRandomId: string
+  defaultExpiry: ArtifactExpiry
+  csp: ArtifactCsp
+  spaFallback: boolean
+  files: ArtifactFileEntry[]
+  totalBytes: number
+  audit: ArtifactAuditReport
+  allowAutoApprove: boolean
+  autoApproveDefault: boolean
+}
+
+export interface ArtifactApproveInput {
+  customSlug: string | null
+  expiry: ArtifactExpiry
+  password: string | null
+  autoApprove: boolean
+}
+
+export interface ChatArtifactPublishResult {
+  status: string
+  hostId: string
+  id: string | null
+  url: string | null
+  version: number | null
+  title: string
+  totalBytes: number
+  deltaBytes: number
+  fileCount: number
+  autoApproved: boolean
+  autoApproveEnabled: boolean
+  passwordProtected: boolean
+  csp: ArtifactCsp
+  expiresAt: string | null
+  declineReason: string | null
+}
+
+export type SecretPolicy = 'warnConfirm' | 'hardBlock'
+
+export interface ShareSettings {
+  defaultExpiry: ArtifactExpiry
+  scrubLocalPaths: boolean
+  secretPolicy: SecretPolicy
+  allowAutoApprove: boolean
 }

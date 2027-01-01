@@ -18,6 +18,8 @@ pub(crate) enum Client {
     Web,
     /// Another machine over the network listener.
     Machine { id: MachineId, paired: bool },
+    /// A registered `axome-share` host syncing coordinator policy (one-way trust).
+    ShareHost { id: MachineId },
 }
 
 pub(crate) struct Session {
@@ -55,11 +57,25 @@ impl Session {
         matches!(self.client, Client::Local | Client::Web)
     }
 
+    pub(crate) fn is_share_host(&self) -> bool {
+        matches!(self.client, Client::ShareHost { .. })
+    }
+
+    pub(crate) fn share_host_id(&self) -> Option<MachineId> {
+        match self.client {
+            Client::ShareHost { id } => Some(id),
+            Client::Local | Client::Web | Client::Machine { .. } => None,
+        }
+    }
+
     pub(crate) fn require_paired(&self) -> Result<(), WireError> {
         match self.client {
             Client::Machine { paired: false, .. } => {
                 Err(unauthorized("client is not paired with this server"))
             }
+            Client::ShareHost { .. } => Err(unauthorized(
+                "share host is not permitted to perform this action",
+            )),
             Client::Local | Client::Web | Client::Machine { paired: true, .. } => Ok(()),
         }
     }
@@ -68,7 +84,7 @@ impl Session {
     pub(crate) fn machine_id(&self) -> Option<MachineId> {
         match self.client {
             Client::Machine { id, .. } => Some(id),
-            Client::Local | Client::Web => None,
+            Client::Local | Client::Web | Client::ShareHost { .. } => None,
         }
     }
 

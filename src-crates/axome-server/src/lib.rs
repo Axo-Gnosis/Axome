@@ -25,6 +25,7 @@ mod route;
 mod runs;
 mod server;
 mod session;
+mod share;
 mod stream;
 #[cfg(test)]
 mod test_future {
