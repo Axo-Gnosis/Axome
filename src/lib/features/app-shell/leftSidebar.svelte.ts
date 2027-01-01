@@ -27,6 +27,7 @@ function load(): { pinned: boolean; width: number } {
 const initial = load()
 let pinned = $state(initial.pinned)
 let width = $state(initial.width)
+let mobileOpen = $state(false)
 
 function save(): void {
   try {
@@ -43,6 +44,22 @@ export function isLeftSidebarPinned(): boolean {
 export function toggleLeftSidebarPinned(): void {
   pinned = !pinned
   save()
+}
+
+export function isMobileSidebarOpen(): boolean {
+  return mobileOpen
+}
+
+export function openMobileSidebar(): void {
+  mobileOpen = true
+}
+
+export function closeMobileSidebar(): void {
+  mobileOpen = false
+}
+
+export function toggleMobileSidebar(): void {
+  mobileOpen = !mobileOpen
 }
 
 export function getLeftSidebarWidth(): number {

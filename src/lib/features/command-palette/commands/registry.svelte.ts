@@ -11,7 +11,12 @@ import {
   setNotificationCenterOpen
 } from '$lib/features/notifications/state.svelte'
 import { getShellListing } from '$lib/features/shells/state.svelte'
-import { isLeftSidebarPinned, toggleLeftSidebarPinned } from '$lib/features/app-shell/leftSidebar.svelte'
+import {
+  isLeftSidebarPinned,
+  isMobileSidebarOpen,
+  toggleLeftSidebarPinned,
+  toggleMobileSidebar
+} from '$lib/features/app-shell/leftSidebar.svelte'
 import {
   getRightPanelView,
   isRightPanelOpen,
@@ -20,6 +25,7 @@ import {
 } from '$lib/features/app-shell/rightPanel.svelte'
 import { isChatRightPanelView } from '$lib/features/app-shell/sidebar/panelViews'
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
+import { isMobile } from '$lib/utils/viewport.svelte'
 import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
 import { openBrowser } from '$lib/features/browser/state.svelte'
 import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
@@ -63,7 +69,13 @@ import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actio
 import { newChat } from '$lib/features/workbench/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
-import { getActiveRightTab, getPaneLayout, getRightTabs, setPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+import {
+  getActiveRightTab,
+  getEffectivePaneLayout,
+  getRightTabs,
+  toggleChatExpanded,
+  toggleTabsExpanded
+} from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
   compareFileWith,
@@ -148,7 +160,7 @@ function folderVisible(): boolean {
 }
 
 function splitVisible(): boolean {
-  return folderVisible() && getPaneLayout() !== 'chat'
+  return folderVisible() && getEffectivePaneLayout() !== 'chat'
 }
 
 function editorVisible(): boolean {
@@ -160,7 +172,10 @@ function canCompareActiveFile(): boolean {
 }
 
 function selectedRightPanelAvailable(): boolean {
-  return !isChatRightPanelView(getRightPanelView()) || (getSelectedItem() !== undefined && getPaneLayout() !== 'tabs')
+  return (
+    !isChatRightPanelView(getRightPanelView()) ||
+    (getSelectedItem() !== undefined && (isMobile() || getEffectivePaneLayout() !== 'tabs'))
+  )
 }
 
 function lastTaskLabel(): string | null {
@@ -538,14 +553,21 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     appCommand({
       id: 'toggle-sidebar',
-      label: () => (isLeftSidebarPinned() ? 'Float Sidebar' : 'Dock Sidebar'),
+      label: () =>
+        isMobile()
+          ? isMobileSidebarOpen()
+            ? 'Close Sidebar'
+            : 'Open Sidebar'
+          : isLeftSidebarPinned()
+            ? 'Float Sidebar'
+            : 'Dock Sidebar',
       group: 'View',
       icon: PanelLeftIcon,
       keywords: ['sidebar', 'drawer', 'left', 'float', 'dock', 'pin', 'unpin'],
       defaultKeybindings: ['Ctrl+Alt+B'],
       terminalPolicy: 'skip-shell-keeps-modals',
-      canRun: () => !isAnyModalOpen(),
-      run: toggleLeftSidebarPinned
+      canRun: () => !isAnyModalOpen() || (isMobile() && isMobileSidebarOpen()),
+      run: () => (isMobile() ? toggleMobileSidebar() : toggleLeftSidebarPinned())
     }),
     folderCommand({
       id: 'toggle-right-panel',
@@ -560,25 +582,25 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     folderCommand({
       id: 'toggle-expand-chat',
-      label: () => (getRightTabs().length > 0 && getPaneLayout() === 'chat' ? 'Show Tabs' : 'Expand Chat'),
+      label: () => (getRightTabs().length > 0 && getEffectivePaneLayout() === 'chat' ? 'Show Tabs' : 'Expand Chat'),
       group: 'View',
       icon: SquareChevronRightIcon,
       keywords: ['expand', 'chat', 'tabs', 'split', 'pane', 'maximize', 'toggle', 'hide', 'show'],
       defaultKeybindings: ['Ctrl+Alt+['],
       terminalPolicy: 'skip-shell',
       when: () => folderVisible() && getRightTabs().length > 0,
-      run: () => setPaneLayout(getPaneLayout() === 'chat' ? 'split' : 'chat')
+      run: () => toggleChatExpanded()
     }),
     folderCommand({
       id: 'toggle-expand-tabs',
-      label: () => (getPaneLayout() === 'tabs' ? 'Show Chat' : 'Expand Tabs'),
+      label: () => (getEffectivePaneLayout() === 'tabs' ? 'Show Chat' : 'Expand Tabs'),
       group: 'View',
       icon: SquareChevronLeftIcon,
       keywords: ['expand', 'tabs', 'chat', 'split', 'pane', 'maximize', 'toggle', 'hide', 'show'],
       defaultKeybindings: ['Ctrl+Alt+]'],
       terminalPolicy: 'skip-shell',
       when: () => folderVisible() && getRightTabs().length > 0,
-      run: () => setPaneLayout(getPaneLayout() === 'tabs' ? 'split' : 'tabs')
+      run: () => toggleTabsExpanded()
     }),
     folderCommand({
       id: 'close-tab',

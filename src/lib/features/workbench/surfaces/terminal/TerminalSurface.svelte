@@ -13,21 +13,27 @@
   import type { TerminalTab } from '$lib/features/workbench/model'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { isEditingElsewhere } from '$lib/utils/dom'
+  import { isMobile, isTouch } from '$lib/utils/viewport.svelte'
   import { getTerminalManager } from './manager'
+  import TerminalTouchBar from './TerminalTouchBar.svelte'
 
   let props: { tab: TerminalTab } | { preview: TerminalDescriptor } = $props()
   const tab = $derived('tab' in props ? props.tab : null)
   const terminal = $derived('tab' in props ? props.tab : props.preview)
   const key = $derived(terminalItemKey(terminal.folderPath, terminal.runId))
   const live = $derived(tab?.status === 'running')
+  const showTouchBar = $derived(Boolean(tab && live && (isMobile() || isTouch())))
 
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
+  let activeManager = $state.raw<TerminalManager | null>(null)
+  let ctrlArmed = $state(false)
   const dropActive = $derived(live && isTerminalDropActive(key))
 
   // Mount attaches and unmount detaches; neither stops the run.
   function attachTerminal(container: HTMLDivElement) {
     const manager = tab ? getTerminalManager(tab) : TerminalManager.preview(terminal)
+    activeManager = manager
     let cancelled = false
     const onError = (cause: unknown) => {
       if (cancelled) return
@@ -42,6 +48,9 @@
     })
     const offReconnect = manager.registerReconnectListener((value) => {
       reconnecting = value
+    })
+    const offCtrl = manager.registerCtrlListener((value) => {
+      ctrlArmed = value
     })
     const mount = manager.attach(container)
     const disposeView = tab
@@ -67,8 +76,11 @@
 
     return () => {
       cancelled = true
+      if (activeManager === manager) activeManager = null
+      ctrlArmed = false
       offError()
       offReconnect()
+      offCtrl()
       mount.dispose()
       disposeView()
     }
@@ -114,9 +126,25 @@
     {/if}
   </div>
 
+  {#if showTouchBar}
+    <TerminalTouchBar
+      {ctrlArmed}
+      onToggleCtrl={() => {
+        activeManager?.setCtrlArmed(!ctrlArmed)
+        activeManager?.focus()
+      }}
+      onSend={(sequence) => {
+        activeManager?.sendText(sequence)
+        activeManager?.focus()
+      }}
+    />
+  {/if}
+
   {#if tab}
     {@const terminalStatus = describeTerminalStatus(tab)}
-    <div class="flex h-9 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
+    <div
+      class="flex min-h-9 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs max-md:pb-[env(safe-area-inset-bottom)]"
+    >
       <div class="flex min-w-0 items-center gap-2">
         <StatusDot tone={terminalStatus.tone} size="sm" />
         <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>

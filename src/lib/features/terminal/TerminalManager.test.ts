@@ -12,7 +12,7 @@ const runes = {
   $derived: Object.assign(value, { by: <T>(read: () => T) => read() })
 }
 Object.assign(globalThis, runes)
-const { TerminalManager } = await import('./TerminalManager').finally(() => {
+const { TerminalManager, applyCtrlModifier } = await import('./TerminalManager').finally(() => {
   for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
 })
 
@@ -311,4 +311,29 @@ test('a new incarnation under the same shell ID replaces the renderer and drops 
   assert.deepEqual(await lines(renderers[1]), ['new screen'])
   assert.deepEqual(titles, ['new title'])
   assert.deepEqual(xtermTitles, ['new title'])
+})
+
+test('applyCtrlModifier converts ASCII control characters and leaves other input untouched', () => {
+  assert.equal(applyCtrlModifier('c'), '\x03')
+  assert.equal(applyCtrlModifier('C'), '\x03')
+  assert.equal(applyCtrlModifier('d'), '\x04')
+  assert.equal(applyCtrlModifier('l'), '\x0c')
+  assert.equal(applyCtrlModifier('['), '\x1b')
+  assert.equal(applyCtrlModifier('@'), '\x00')
+  assert.equal(applyCtrlModifier('1'), null)
+  assert.equal(applyCtrlModifier('ab'), null)
+  assert.equal(applyCtrlModifier(''), null)
+})
+
+test('sendText disarms sticky Ctrl and notifies listeners', (t) => {
+  const { manager } = harness(t)
+  const states: boolean[] = []
+  const off = manager.registerCtrlListener((armed) => states.push(armed))
+  try {
+    manager.setCtrlArmed(true)
+    manager.sendText('\x1b')
+    assert.deepEqual(states, [false, true, false])
+  } finally {
+    off()
+  }
 })

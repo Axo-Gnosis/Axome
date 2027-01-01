@@ -589,13 +589,15 @@
         {#if writingBlocked}
           <span class="text-subtle">Resolve conflicts to return to Writing</span>
         {:else if mode === 'writing'}
-          <Tabs.Root value={getMarkdownWidth()} onValueChange={(v) => setMarkdownWidth(v as MarkdownWidth)}>
-            <Tabs.List>
-              <Tabs.Trigger value="narrow">Narrow</Tabs.Trigger>
-              <Tabs.Trigger value="wide">Wide</Tabs.Trigger>
-              <Tabs.Trigger value="full">Full</Tabs.Trigger>
-            </Tabs.List>
-          </Tabs.Root>
+          <div class="max-md:hidden">
+            <Tabs.Root value={getMarkdownWidth()} onValueChange={(v) => setMarkdownWidth(v as MarkdownWidth)}>
+              <Tabs.List>
+                <Tabs.Trigger value="narrow">Narrow</Tabs.Trigger>
+                <Tabs.Trigger value="wide">Wide</Tabs.Trigger>
+                <Tabs.Trigger value="full">Full</Tabs.Trigger>
+              </Tabs.List>
+            </Tabs.Root>
+          </div>
         {/if}
         <Tabs.Root
           value={writingBlocked ? 'source' : mode}

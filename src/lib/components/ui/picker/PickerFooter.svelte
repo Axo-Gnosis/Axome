@@ -48,7 +48,9 @@
     <span class="min-w-0 truncate">{@render target()}</span>
   {/if}
   <div class="ms-auto flex shrink-0 items-center gap-3">
-    <PaletteHints {hints} />
+    <div class="flex items-center gap-3 max-md:hidden touch:hidden">
+      <PaletteHints {hints} />
+    </div>
     {#if actions}<div class="flex items-center gap-1.5">{@render actions()}</div>{/if}
   </div>
 </div>

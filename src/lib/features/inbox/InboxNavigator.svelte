@@ -22,7 +22,7 @@
   } from '$lib/features/projects/state.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
-  import { getOpenTabFolders, getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+  import { getEffectivePaneLayout, getOpenTabFolders } from '$lib/features/workbench/rightPane.svelte'
   import { openChat, openFolder } from '$lib/features/workbench/state.svelte'
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import InboxFilterMenu from './InboxFilterMenu.svelte'
@@ -72,7 +72,8 @@
       isSpace: isSpaceFolder,
       machineName,
       isMachineConnected,
-      isChatSelected: (folderPath, sessionId) => getPaneLayout() !== 'tabs' && isChatSelected(folderPath, sessionId)
+      isChatSelected: (folderPath, sessionId) =>
+        getEffectivePaneLayout() !== 'tabs' && isChatSelected(folderPath, sessionId)
     })
   )
   const focusedFolderPath = $derived(getActiveFolderPath())
@@ -278,7 +279,7 @@
     bind:ref={searchInput}
     placeholder="Search projects and chats"
     aria-label="Search projects and chats"
-    class="h-7 bg-ground py-1 pr-7 text-sm"
+    class="h-7 bg-ground py-1 pr-7 text-sm max-md:h-9 max-md:text-xl"
     spellcheck={false}
     onfocus={() => (searchFocused = true)}
     onblur={() => (searchFocused = false)}

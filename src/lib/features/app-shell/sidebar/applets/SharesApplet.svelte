@@ -124,7 +124,7 @@
               </span>
             </button>
             <div
-              class="flex shrink-0 items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
+              class="flex shrink-0 items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 touch:opacity-100"
             >
               <IconButton
                 size="sm"

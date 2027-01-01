@@ -7,6 +7,7 @@
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { cn } from '$lib/utils/cn'
+  import { isMobile } from '$lib/utils/viewport.svelte'
   import { getAppCommandGroups, getEditorCommandGroups } from '$lib/features/command-palette/commands/registry.svelte'
   import { getTaskPaletteGroups } from '$lib/features/command-palette/commands/tasks.svelte'
   import type {
@@ -269,8 +270,9 @@
       aria-label="Search commands"
       placeholder={filePick?.placeholder ?? MODE_PLACEHOLDERS[paletteMode]}
       bind:value={search}
+      onClose={isMobile() ? () => setCommandPaletteOpen(false) : undefined}
     />
-    <Command.List bind:ref={commandListNode} class="max-h-[50vh]">
+    <Command.List bind:ref={commandListNode} class="max-h-[50vh] max-md:max-h-none max-md:min-h-0 max-md:flex-1">
       <Command.Empty />
 
       {#each activeGroups as group, i (group.heading)}
@@ -296,7 +298,7 @@
               {/if}
               {#if canEditShortcut || effectiveShortcuts.length > 0}
                 {@const primaryShortcut = effectiveShortcuts[0]}
-                <span class="ml-auto flex items-center gap-1.5">
+                <span class="ml-auto flex items-center gap-1.5 max-md:hidden">
                   {#if canEditShortcut}
                     <button
                       type="button"

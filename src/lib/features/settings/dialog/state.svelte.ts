@@ -8,6 +8,7 @@ let settingsPage = $state('appearance')
 let openingFolder = $state<string | null>(null)
 // Bumped by every explicit opening, so the dialog reloads settings even for the same host.
 let openRevision = $state(0)
+let mobileView = $state<'index' | 'detail'>('index')
 
 export type ExtensionSettingsTarget = {
   hostFolder: string | null
@@ -52,9 +53,9 @@ export function closeArtifactDetail(): void {
 }
 
 export function openArtifactSettings(target: ArtifactDetailTarget, folderPath: string | null): void {
+  openSettings(folderPath)
   setSettingsPage('sharing')
   artifactDetail = target
-  openSettings(folderPath)
 }
 
 export function getProviderDetail(): ProviderDetailTarget | null {
@@ -114,8 +115,8 @@ export function openExtensionSettings(target: ExtensionSettingsTarget, folderPat
 
 /** Opens the settings dialog on `page`; an open dialog only switches page and keeps its host. */
 export function openSettingsPage(page: string, folderPath: string | null): void {
-  setSettingsPage(page)
   openSettings(folderPath)
+  setSettingsPage(page)
 }
 
 /**
@@ -129,9 +130,18 @@ export function openSettingsPageFor(page: string, folderPath: string | null): vo
   artifactDetail = null
   scrollToProject = false
   settingsPage = page
+  mobileView = 'detail'
   openingFolder = folderPath
   openRevision++
   settingsOpen = true
+}
+
+export function getSettingsMobileView(): 'index' | 'detail' {
+  return mobileView
+}
+
+export function setSettingsMobileView(view: 'index' | 'detail'): void {
+  mobileView = view
 }
 
 export function getSettingsOpenRevision(): number {
@@ -152,6 +162,7 @@ export function setSettingsPage(page: string): void {
   if (page !== 'providers') providerDetail = null
   if (page !== 'sharing') artifactDetail = null
   settingsPage = page
+  mobileView = 'detail'
 }
 
 export function isSettingsOpen(): boolean {
@@ -160,6 +171,7 @@ export function isSettingsOpen(): boolean {
 
 export function openSettings(folderPath: string | null): void {
   if (settingsOpen) return
+  mobileView = 'index'
   openingFolder = folderPath
   settingsOpen = true
 }
@@ -172,6 +184,7 @@ export function closeSettings(): void {
   providerDetail = null
   artifactDetail = null
   scrollToProject = false
+  mobileView = 'index'
   openingFolder = null
   settingsOpen = false
 }

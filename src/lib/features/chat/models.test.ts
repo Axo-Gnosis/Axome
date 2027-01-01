@@ -17,7 +17,9 @@ const catalog: ChatModelCatalog = {
   defaultModel: null,
   defaultThinking: 'off',
   defaultServiceTier: 'standard',
-  keepsServiceTier: false
+  keepsServiceTier: false,
+  personas: [],
+  defaultAgent: null
 }
 
 test('views share a catalog, refresh it while held and keep it across project switches', async (t) => {

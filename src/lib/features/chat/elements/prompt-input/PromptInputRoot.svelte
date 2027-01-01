@@ -1000,7 +1000,7 @@
         'aria-multiline': 'true',
         'aria-label': placeholder,
         class:
-          'min-h-14 max-h-60 overflow-y-auto whitespace-pre-wrap break-words px-4 pt-3 pb-2 text-base leading-relaxed text-fg outline-none selection:bg-selection selection:text-bright [&_img.ProseMirror-separator]:inline [&_img.ProseMirror-separator]:border-0 [&_img.ProseMirror-separator]:m-0'
+          'min-h-14 max-h-60 overflow-y-auto whitespace-pre-wrap break-words px-4 pt-3 pb-2 text-base leading-relaxed text-fg outline-none selection:bg-selection selection:text-bright max-md:px-3 max-md:text-xl [&_img.ProseMirror-separator]:inline [&_img.ProseMirror-separator]:border-0 [&_img.ProseMirror-separator]:m-0'
       },
       editable: () => !disabled,
       dispatchTransaction(transaction) {
@@ -1300,7 +1300,7 @@
               tooltip="Stop"
               shortcut={chatShortcut('stop')}
               tooltipSide="top"
-              class="bg-danger-bg text-danger hover:bg-danger/20"
+              class="shrink-0 bg-danger-bg text-danger hover:bg-danger/20"
               onclick={() => onStop?.()}
             >
               <Icon icon={StopIcon} size={13} />
@@ -1312,7 +1312,7 @@
               shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
               tooltipSide="top"
               disabled={!canSend}
-              class={canSend ? 'bg-accent-dim text-on-accent hover:bg-accent hover:text-on-accent' : ''}
+              class={cn('shrink-0', canSend && 'bg-accent-dim text-on-accent hover:bg-accent hover:text-on-accent')}
               onclick={(event) => void submit(event.altKey)}
             >
               <Icon

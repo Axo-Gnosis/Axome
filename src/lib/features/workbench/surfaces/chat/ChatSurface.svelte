@@ -170,13 +170,20 @@
   // Nothing folder-scoped can load for a chat whose folder is gone.
   const folderGone = $derived(blocked?.kind === 'folderMissing')
   $effect(() => controller.holdExtensions())
-  $effect(() => {
+  $effect.pre(() => {
     if (!folderGone) return holdChatModels(folderPath)
   })
   const models = $derived(getChatModels(folderPath))
   const catalog = $derived(models.catalog)
   const available = $derived(mergeModels(catalog?.models ?? [], chat?.live.availableModels ?? []))
   const { turns, personas } = $derived(controller)
+  // On a new draft, wait until the folder catalog (or live chat) is known so hero, personas,
+  // machines, and the composer all mount on the same frame with zero late pop-in.
+  const stageReady = $derived(
+    !draftOrigin || !!catalog || !!chat || !!models.error || !!blocked || controller.connection === 'closed'
+  )
+  const stagePersonas = $derived(chat ? personas : (catalog?.personas ?? []))
+  const selectedAgent = $derived(chat ? chat.live.selected.agent : (catalog?.defaultAgent ?? null))
   const jobIndex = $derived(transcriptJobs(turns))
   const completedAgents = $derived(isChild ? null : turnAgentCompletions(turns, jobIndex))
   const captures = $derived(sessionCaptures(folderPath, sessionId).filter(isShown))
@@ -214,13 +221,19 @@
   const paused = $derived(
     controller.relocating || controller.connection !== 'live' || !!chat?.live.maintenance || !!blocked
   )
+  const shownModel = $derived(
+    model ?? (draftOrigin ? (catalog?.defaultModel ?? catalog?.models[0]?.selector ?? null) : null)
+  )
+  const shownThinking = $derived(
+    chat ? (chat.live.selected.thinking ?? null) : draftOrigin ? (catalog?.defaultThinking ?? null) : null
+  )
+  const shownTier = $derived(
+    chat ? (chat.live.selected.serviceTier ?? null) : draftOrigin ? (catalog?.defaultServiceTier ?? null) : null
+  )
   // The model with its effort and tier as one selector, the way the picker reads and writes a choice.
   const selection = $derived(
-    model
-      ? (canonicalSelector(
-          { model, effort: chat?.live.selected.thinking ?? null, tier: chat?.live.selected.serviceTier ?? null },
-          available
-        ) ?? model)
+    shownModel
+      ? (canonicalSelector({ model: shownModel, effort: shownThinking, tier: shownTier }, available) ?? shownModel)
       : ''
   )
   const modelDisabled = $derived(paused || controller.readOnly || (!available.length && !model))
@@ -641,12 +654,11 @@
             />
           {/if}
         {/snippet}
-        {#if draftOrigin}
+        {#if draftOrigin && stageReady}
           <ChatEmptyStage
             {folderPath}
-            ready={chat !== null || controller.connection === 'closed'}
-            {personas}
-            selectedAgent={chat?.live.selected.agent ?? null}
+            personas={stagePersonas}
+            {selectedAgent}
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
             onSelectPersona={(agent) => reportFailure(controller.setAgent(agent))}
             onSelectMachine={(target) => void openFolder(target, { origin: draftOrigin })}
@@ -737,7 +749,7 @@
                 <Button variant="outline" size="xs" onclick={() => void controller.resume()}>Resume</Button>
               {/if}
             </div>
-          {:else}
+          {:else if stageReady}
             <PromptInput
               bind:this={composer}
               bind:parts={controller.draft}

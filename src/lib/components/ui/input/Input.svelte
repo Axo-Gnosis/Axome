@@ -2,7 +2,7 @@
   import { tv } from 'tailwind-variants'
 
   export const inputVariants = tv({
-    base: 'w-full rounded border border-edge bg-surface px-2.5 py-1.5 text-base text-fg transition-colors outline-none placeholder:text-subtle focus:border-accent'
+    base: 'w-full rounded border border-edge bg-surface px-2.5 py-1.5 text-base text-fg transition-colors outline-none placeholder:text-subtle focus:border-accent max-md:text-xl'
   })
 </script>
 

@@ -60,13 +60,13 @@
     slots: {
       wrapper: 'group/sidebar-row relative',
       controls:
-        'pointer-events-none absolute flex shrink-0 items-center gap-0.5 opacity-0 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 group-has-[:focus-visible]/sidebar-row:pointer-events-auto group-has-[:focus-visible]/sidebar-row:opacity-100'
+        'pointer-events-none absolute flex shrink-0 items-center gap-0.5 opacity-0 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 group-has-[:focus-visible]/sidebar-row:pointer-events-auto group-has-[:focus-visible]/sidebar-row:opacity-100 touch:pointer-events-auto touch:opacity-100'
     },
     variants: {
       placement: {
         inline: {
           wrapper: 'pr-1',
-          controls: 'end-1 group-hover/sidebar-row:static group-has-[:focus-visible]/sidebar-row:static'
+          controls: 'end-1 group-hover/sidebar-row:static group-has-[:focus-visible]/sidebar-row:static touch:static'
         },
         'top-end': { controls: 'top-1 end-1.5' }
       }

@@ -435,6 +435,10 @@ export interface ChatModelCatalog {
   defaultServiceTier: ChatServiceTier
   /** Switching models carries the service tier over instead of returning to standard. */
   keepsServiceTier: boolean
+  /** Root personas available in this folder's catalog so the new-chat stage renders before attach. */
+  personas: ChatAgentInfo[]
+  /** Resolved `axo.defaultAgent` when it names a root persona in `personas`. */
+  defaultAgent: string | null
 }
 
 export type ChatContent = { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }

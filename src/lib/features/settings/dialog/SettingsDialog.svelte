@@ -21,6 +21,7 @@
   import * as Tooltip from '$lib/components/ui/tooltip'
   import {
     AppWindowIcon,
+    ArrowLeft02Icon,
     BrainIcon,
     Cancel01Icon,
     CloudIcon,
@@ -42,6 +43,9 @@
   import { machineName } from '$lib/features/machines/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { hostOf, hostRootKey } from '$lib/utils/location'
+  import { cn } from '$lib/utils/cn'
+  import { registerBackHandler } from '$lib/utils/backNavigation.svelte'
+  import { isMobile } from '$lib/utils/viewport.svelte'
   import { platform } from '$lib/platform'
   import { onMount, untrack, type Component } from 'svelte'
 
@@ -73,9 +77,11 @@
     getPageSections,
     getProviderDetail,
     getSettingsLoadFolder,
+    getSettingsMobileView,
     getSettingsOpenRevision,
     getSettingsPage,
     isExtensionProjectScroll,
+    setSettingsMobileView,
     setSettingsPage
   } from './state.svelte'
 
@@ -318,9 +324,24 @@
     spy()
   })
 
+  const mobile = $derived(isMobile())
+  const mobileView = $derived(getSettingsMobileView())
+
+  $effect(() =>
+    registerBackHandler({
+      priority: 'subview',
+      isActive: () => open && mobile && mobileView === 'detail',
+      onBack: () => {
+        if (detailBreadcrumb) detailBreadcrumb.onBack()
+        else setSettingsMobileView('index')
+      }
+    })
+  )
+
   function openPage(id: string) {
     if (id === activeItem.id && detailBreadcrumb) {
       detailBreadcrumb.onBack()
+      setSettingsMobileView('detail')
       return
     }
     setSettingsPage(id)
@@ -403,10 +424,22 @@
   label="Settings"
   onModalClose={onClose}
 >
-  <aside class="flex w-60 shrink-0 flex-col border-r border-edge bg-surface">
-    <header class="flex h-12 shrink-0 items-center gap-2 border-b border-edge px-4 text-md font-semibold text-bright">
-      <Icon icon={Settings01Icon} size={14} class="text-accent" />
-      Settings
+  <aside
+    class={cn(
+      'flex shrink-0 flex-col border-r border-edge bg-surface',
+      mobile ? (mobileView === 'index' ? 'w-full border-r-0 pb-[env(safe-area-inset-bottom)]' : 'hidden') : 'w-60'
+    )}
+  >
+    <header
+      class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-edge px-4 text-md font-semibold text-bright"
+    >
+      <div class="flex items-center gap-2">
+        <Icon icon={Settings01Icon} size={14} class="text-accent" />
+        Settings
+      </div>
+      {#if mobile}
+        <IconButton tooltip="Close" onclick={onClose}><Icon icon={Cancel01Icon} size={14} /></IconButton>
+      {/if}
     </header>
     <nav class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-3" aria-label="Settings pages">
       {#each groups as group (group.title)}
@@ -421,7 +454,8 @@
             <button
               type="button"
               aria-current={selected ? 'page' : undefined}
-              class="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-base {selected
+              class="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-base max-md:py-2.5 {selected &&
+              !mobile
                 ? 'bg-accent-bg text-bright [&_svg]:text-accent'
                 : 'text-muted hover:bg-raised hover:text-fg'}"
               onclick={() => openPage(item.id)}
@@ -433,7 +467,7 @@
               {/if}
               <span class="truncate">{item.label}</span>
             </button>
-            {#if selected && overflowing && sections.length > 1}
+            {#if !mobile && selected && overflowing && sections.length > 1}
               <ul class="my-1 ml-4 border-l border-edge">
                 {#each sections as section (section.id)}
                   {@const current = section.id === currentSection}
@@ -470,27 +504,44 @@
     </footer>
   </aside>
 
-  <main class="flex min-w-0 flex-1 flex-col">
-    <header class="flex h-12 shrink-0 items-center justify-between border-b border-edge px-5">
-      {#if detailBreadcrumb}
-        <nav aria-label="Breadcrumb" class="flex min-w-0 items-center gap-2 text-md font-semibold">
-          <Button
-            type="button"
-            variant="text"
-            class="rounded-sm p-0 text-md font-semibold"
-            onclick={detailBreadcrumb.onBack}>{activeItem.label}</Button
+  <main class={cn('flex min-w-0 flex-1 flex-col', mobile && mobileView === 'index' && 'hidden')}>
+    <header class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-edge px-5 max-md:px-3">
+      <div class="flex min-w-0 items-center gap-1.5">
+        {#if mobile}
+          <IconButton
+            size="md"
+            tooltip="Back to Settings"
+            onclick={() => {
+              if (detailBreadcrumb) detailBreadcrumb.onBack()
+              else setSettingsMobileView('index')
+            }}
           >
-          <span aria-hidden="true" class="shrink-0 font-normal text-subtle">/</span>
-          <h1 class="truncate text-bright">{detailBreadcrumb.title}</h1>
-        </nav>
-      {:else}
-        <h1 class="truncate text-md font-semibold text-bright">{activeItem.label}</h1>
-      {/if}
+            <Icon icon={ArrowLeft02Icon} size={16} />
+          </IconButton>
+        {/if}
+        {#if detailBreadcrumb}
+          <nav aria-label="Breadcrumb" class="flex min-w-0 items-center gap-2 text-md font-semibold">
+            <Button
+              type="button"
+              variant="text"
+              class="rounded-sm p-0 text-md font-semibold"
+              onclick={detailBreadcrumb.onBack}>{activeItem.label}</Button
+            >
+            <span aria-hidden="true" class="shrink-0 font-normal text-subtle">/</span>
+            <h1 class="truncate text-bright">{detailBreadcrumb.title}</h1>
+          </nav>
+        {:else}
+          <h1 class="truncate text-md font-semibold text-bright">{activeItem.label}</h1>
+        {/if}
+      </div>
       <IconButton tooltip="Close" onclick={onClose}><Icon icon={Cancel01Icon} size={14} /></IconButton>
     </header>
 
     <ScrollArea class="min-h-0 flex-1" bind:viewportRef={viewport}>
-      <div bind:this={content} class="mx-auto flex w-full max-w-4xl flex-col px-10 py-10">
+      <div
+        bind:this={content}
+        class="mx-auto flex w-full max-w-4xl flex-col px-10 py-10 max-md:px-4 max-md:py-5 max-md:pb-[calc(1.25rem+env(safe-area-inset-bottom))]"
+      >
         {#if !detailBreadcrumb || remoteSettingsHost}
           <div class="mb-8 flex flex-col gap-1.5 border-b border-edge pb-6">
             {#if !detailBreadcrumb}

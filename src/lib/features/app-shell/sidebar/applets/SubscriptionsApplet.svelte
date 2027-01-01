@@ -205,7 +205,7 @@
                       'col-start-4 row-start-1 @min-[26rem]:col-start-5',
                       isPinned
                         ? 'bg-accent-bg text-accent hover:bg-accent-bg hover:text-accent-bright'
-                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 touch:opacity-100'
                     )}
                     onclick={() => void togglePin(account.provider.id, limit.id)}
                   >

@@ -529,10 +529,10 @@ function ensureGitChangedListener(): Promise<void> {
       if (error !== null) {
         if (getGitSummary(folder_path)?.is_repo !== false) {
           gitStore.patch(folder_path, { watchError: error })
+          // Only a reported degradation on a repository rearms the watcher.
+          // Ordinary changes stay on the cheap refresh path.
+          void armGitWatch(folder_path)
         }
-        // Only a reported degradation rearms the watcher. Ordinary changes
-        // stay on the cheap refresh path.
-        void armGitWatch(folder_path)
       }
       // The settling action refreshes and bumps for this change too.
       if (rt.inFlightActions > 0) {
@@ -641,6 +641,10 @@ export async function ensureGitWatch(
   // A completed init/clone must not resurrect state after its last tab closed.
   const rt = runtimes.get(folderPath)
   if (!rt) return
+  if (getGitSummary(folderPath)?.is_repo === false) {
+    await refreshRepo(folderPath, scope)
+    if (!current() || runtimes.get(folderPath) !== rt || !rt.confirmed?.is_repo) return
+  }
   await armGitWatch(folderPath)
   if (!current() || runtimes.get(folderPath) !== rt) return
   await refreshRepo(folderPath, scope)
@@ -656,23 +660,23 @@ export function activateGitFolder(folderPath: string, snapshot?: ReturnType<type
     tick: (path) => reconcileActiveFolder(path)
   })
   if (refs === 0) {
-    // Warm as soon as we know it's a repository, without waiting for the watcher to walk the tree.
-    const armed = armGitWatch(folderPath)
+    // Wait until the first summary confirms this folder is a repository before
+    // arming the watcher, so non-repo folders (e.g. Space) never churn git_watch.
     rt.activeReady = (async () => {
       const first = refreshGit(folderPath)
-      if (snapshot) warmRepo(folderPath, true)
+      if (snapshot?.summary?.is_repo) warmRepo(folderPath, true)
       await first
       if (runtimes.get(folderPath) !== rt) return
       const before = rt.confirmed
-      if (!snapshot && before?.is_repo) warmRepo(folderPath, false)
-      await armed
+      if (!before?.is_repo) return
+      if (!snapshot?.summary?.is_repo) warmRepo(folderPath, false)
+      await armGitWatch(folderPath)
       if (runtimes.get(folderPath) !== rt) return
       await refreshGit(folderPath)
       if (runtimes.get(folderPath) !== rt || !rt.confirmed?.is_repo) return
       // Equal summaries (including HEAD) keep their identity. Ref-only edits missed during
       // registration are reconciled on window focus or the next full watcher event.
-      if (!snapshot && !before?.is_repo) warmRepo(folderPath, false)
-      else if (rt.confirmed !== before) void refreshRefs(folderPath, rt)
+      if (rt.confirmed !== before) void refreshRefs(folderPath, rt)
     })()
   }
 

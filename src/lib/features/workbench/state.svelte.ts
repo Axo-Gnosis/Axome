@@ -29,7 +29,7 @@ import {
   updateChatItem
 } from './openItems.svelte'
 import { forgetLastChat, loadLastChat } from './persistence'
-import { closeChatTabs, getPaneLayout, restoreRightPanes, setPaneLayout } from './rightPane.svelte'
+import { closeChatTabs, restoreRightPanes, revealChatPane, setPaneLayout } from './rightPane.svelte'
 
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
@@ -68,7 +68,7 @@ function ensureChatItem(item: OpenChatItem): chats.ChatRegistryEntry {
 function selectChatItem(item: OpenChatItem): ChatItemId {
   ensureChatItem(item)
   selectOpenItem(item.key)
-  if (getPaneLayout(item.folderPath) === 'tabs') setPaneLayout('split', item.folderPath)
+  revealChatPane(item.folderPath)
   return item.key
 }
 

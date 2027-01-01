@@ -25,6 +25,7 @@ import {
 } from '$lib/features/workbench/surfaces/text/buffers.svelte'
 import { platform } from '$lib/platform'
 import { isPathWithin } from '$lib/utils/paths'
+import { isMobile } from '$lib/utils/viewport.svelte'
 import type { HostId } from '$lib/utils/location'
 import type { TerminalStatus, TerminalViewPatch } from '$lib/features/terminal/behaviors'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
@@ -155,6 +156,12 @@ export function getPaneLayout(folderPath?: string | null): PaneLayout {
   return pane.tabs.length > 0 ? pane.layout : 'chat'
 }
 
+/** Effective layout for the current viewport: mobile never splits chat and tabs side by side. */
+export function getEffectivePaneLayout(folderPath?: string | null): PaneLayout {
+  const layout = getPaneLayout(folderPath)
+  return isMobile() && layout === 'split' ? 'tabs' : layout
+}
+
 export function setPaneLayout(layout: PaneLayout, folderPath?: string | null): void {
   const key = resolvePaneKey(folderPath)
   if (!key) return
@@ -162,6 +169,23 @@ export function setPaneLayout(layout: PaneLayout, folderPath?: string | null): v
   const next = pane.tabs.length > 0 ? layout : 'chat'
   if (pane.layout === next) return
   writePane(key, { ...pane, layout: next })
+}
+
+/** Ensure the chat pane is visible when selecting a chat while tabs cover it. */
+export function revealChatPane(folderPath?: string | null): void {
+  if (getEffectivePaneLayout(folderPath) === 'tabs') {
+    setPaneLayout(isMobile() ? 'chat' : 'split', folderPath)
+  }
+}
+
+/** Toggle between chat-only and showing tabs (split on desktop, full-width tabs on mobile). */
+export function toggleChatExpanded(folderPath?: string | null): void {
+  setPaneLayout(getEffectivePaneLayout(folderPath) === 'chat' ? (isMobile() ? 'tabs' : 'split') : 'chat', folderPath)
+}
+
+/** Toggle between full-width tabs and showing chat (split on desktop, full-width chat on mobile). */
+export function toggleTabsExpanded(folderPath?: string | null): void {
+  setPaneLayout(getEffectivePaneLayout(folderPath) === 'tabs' ? (isMobile() ? 'chat' : 'split') : 'tabs', folderPath)
 }
 
 function activateTab(key: string, pane: RightPane, tabId: TabId, promoted = false): void {

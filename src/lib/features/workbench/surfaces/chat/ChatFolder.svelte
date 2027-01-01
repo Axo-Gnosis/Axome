@@ -48,7 +48,7 @@
         size="sm"
         aria-label={`${label}: ${fullPath}`}
         disabled={!onPick}
-        class={cn('max-w-64 min-w-0 shrink gap-1.5 px-2 font-mono', gone && 'text-danger')}
+        class={cn('max-w-64 min-w-0 shrink gap-1.5 px-2 font-mono max-md:max-w-28', gone && 'text-danger')}
         onclick={(event) => onPick?.(event.currentTarget)}
         {@attach (node: HTMLElement) => {
           ref = node
@@ -57,7 +57,7 @@
       >
         <!-- The leading path gives way first, so the folder's own name stays readable. -->
         <span class={cn('flex min-w-0', gone && 'line-through')}>
-          <span class={cn('min-w-0 truncate', !gone && 'text-subtle')}>{place.prefix}</span>
+          <span class={cn('min-w-0 truncate max-md:hidden', !gone && 'text-subtle')}>{place.prefix}</span>
           <span
             class="max-w-full shrink-0 truncate"
             style:color={gone ? undefined : getPathColor(folderPath, getActivePolarity())}>{place.name}</span

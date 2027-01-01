@@ -40,7 +40,7 @@
   >
     ?
   </Tooltip.Trigger>
-  <Content class={contentClass}>
+  <Content allowTouch class={contentClass}>
     {#if children}{@render children()}{/if}
   </Content>
 </Tooltip.Root>

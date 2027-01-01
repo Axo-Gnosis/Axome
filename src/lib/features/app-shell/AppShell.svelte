@@ -48,12 +48,20 @@
     refreshSettingsDiagnostics
   } from '$lib/features/settings/state/diagnostics.svelte'
   import type { Snippet } from 'svelte'
+  import { pushState } from '$app/navigation'
   import { initDeepLinks } from '$lib/features/machines/deepLink'
   import { initMachines } from '$lib/features/machines/state.svelte'
   import { initSharingState } from '$lib/features/sharing/state.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/actions'
+  import { initMobileBackNavigation } from '$lib/utils/backNavigation.svelte'
+  import { isMobile, isTouch } from '$lib/utils/viewport.svelte'
 
   let { children, closing = false }: { children: Snippet; closing?: boolean } = $props()
+
+  initMobileBackNavigation(
+    () => !platform.native && (isMobile() || isTouch()),
+    () => pushState('', { axomeBack: true })
+  )
 
   // Typography settings override the bundled @theme font tokens.
   $effect(() => {
@@ -160,7 +168,7 @@
 </script>
 
 <Tooltip.Provider delayDuration={300}>
-  <div class="flex h-screen flex-col overflow-clip" inert={closing}>
+  <div class="flex h-dvh flex-col overflow-clip" inert={closing}>
     <main class="flex min-h-0 flex-1 flex-col overflow-clip">
       {@render children()}
     </main>

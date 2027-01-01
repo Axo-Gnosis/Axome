@@ -1,5 +1,6 @@
 @import 'tailwindcss' source('../src');
 @source not '../src/lib/assets';
+@custom-variant touch (@media (hover: none));
 
 /*
  * Axome Design Tokens

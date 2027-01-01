@@ -6,16 +6,17 @@
 <script lang="ts">
   import { IconButton } from '$lib/components/ui/button'
   import { TabButton, TabStrip } from '$lib/components/ui/tab-strip'
+  import { openMobileSidebar } from '$lib/features/app-shell/leftSidebar.svelte'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import { displayLocation } from '$lib/features/machines/state.svelte'
   import {
     getActiveRightTab,
-    getPaneLayout,
+    getEffectivePaneLayout,
     getRightTabs,
     promoteRightTab,
     setActiveRightTab,
-    setPaneLayout
+    toggleTabsExpanded
   } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
   import { isChatScopedTab, type RightTab } from '$lib/features/workbench/model'
@@ -31,9 +32,11 @@
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
+  import { isMobile } from '$lib/utils/viewport.svelte'
   import {
     FileDiffIcon,
     Globe02Icon,
+    Menu01Icon,
     MessagesSquareIcon,
     SquareChevronLeftIcon,
     SquareChevronRightIcon,
@@ -42,13 +45,14 @@
 
   let { folderPath = null, chatOnly = false }: { folderPath?: string | null; chatOnly?: boolean } = $props()
 
+  const mobile = $derived(isMobile())
   const allTabs = $derived(getRightTabs(folderPath))
   let tabs = $derived(chatOnly ? allTabs.filter(isChatScopedTab) : allTabs)
   const rawActiveTab = $derived(getActiveRightTab(folderPath))
   let activeTab = $derived(
     chatOnly ? (rawActiveTab && isChatScopedTab(rawActiveTab) ? rawActiveTab : (tabs[0] ?? null)) : rawActiveTab
   )
-  let tabsExpanded = $derived(getPaneLayout(folderPath) === 'tabs')
+  let tabsExpanded = $derived(getEffectivePaneLayout(folderPath) === 'tabs')
   const expandTabsShortcut = $derived(formatShortcut(getCommandShortcut('toggle-expand-tabs')))
 
   function tabTitle(tab: RightTab): string {
@@ -70,12 +74,19 @@
 <div data-slot="right-split-pane" class="flex min-h-0 min-w-0 flex-1 flex-col bg-ground">
   <!-- Per-project right-pane tab bar -->
   <div class="flex h-9 shrink-0 items-stretch border-b border-edge bg-surface select-none">
+    {#if mobile}
+      <div class="flex w-9 shrink-0 items-center justify-center border-r border-edge">
+        <IconButton size="md" tooltip="Projects and chats" onclick={openMobileSidebar}>
+          <Icon icon={Menu01Icon} size={16} />
+        </IconButton>
+      </div>
+    {/if}
     <div class="flex w-9 shrink-0 items-center justify-center border-r border-edge">
       <IconButton
         size="md"
         tooltip={tabsExpanded ? 'Show chat' : 'Expand tabs'}
         shortcut={expandTabsShortcut}
-        onclick={() => setPaneLayout(tabsExpanded ? 'split' : 'tabs', folderPath)}
+        onclick={() => toggleTabsExpanded(folderPath)}
       >
         <Icon icon={tabsExpanded ? SquareChevronRightIcon : SquareChevronLeftIcon} size={15} />
       </IconButton>

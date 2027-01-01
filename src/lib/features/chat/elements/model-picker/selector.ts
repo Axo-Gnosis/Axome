@@ -2,6 +2,16 @@ import type { ChatBackend, ChatModel, ChatModelRole, ChatServiceTier, ChatThinki
 
 export const THINKING_LEVELS: readonly ChatThinking[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
+export const EFFORT_SHORT_LABELS: Readonly<Record<ChatThinking, string>> = {
+  off: 'Off',
+  minimal: 'Min',
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max'
+}
+
 export const EFFORT_DESCRIPTIONS: Readonly<Record<ChatThinking, string>> = {
   off: 'No reasoning',
   minimal: 'Fast reasoning',
@@ -118,6 +128,27 @@ export function thinkingLevels(
 ): readonly ChatThinking[] {
   if (selected && live.length) return live
   return model?.thinking.length ? model.thinking : THINKING_LEVELS
+}
+
+/** Index of `value` in `stops`, or the closest stop by thinking order when `value` isn't offered. */
+export function nearestStopIndex(stops: readonly (ChatThinking | null)[], value: ChatThinking | null): number {
+  const exact = stops.indexOf(value)
+  if (exact >= 0) return exact
+  if (!stops.length || value === null) return 0
+  const target = THINKING_LEVELS.indexOf(value)
+  if (target < 0) return 0
+  let bestIdx = 0
+  let bestDist = Infinity
+  for (let i = 0; i < stops.length; i++) {
+    const stop = stops[i]
+    if (stop === null) continue
+    const dist = Math.abs(THINKING_LEVELS.indexOf(stop) - target)
+    if (dist < bestDist) {
+      bestDist = dist
+      bestIdx = i
+    }
+  }
+  return bestIdx
 }
 
 /** Display only: whether picking `model` continues the chat on another backend (the server decides). */

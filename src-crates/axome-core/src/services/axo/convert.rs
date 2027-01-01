@@ -1646,8 +1646,67 @@ pub(super) fn display_path(path: &Path, folder: &Path) -> String {
         .into_owned()
 }
 
-pub(super) fn toolbox(session: &axo::Session, folder: &Path) -> ChatToolbox {
+fn agent_info(def: &axo::context::agents::AgentDef, folder: &Path) -> ChatAgentInfo {
     use axo::context::agents::{AgentDef, RunAs};
+    use axo::context::modes::BashAccess;
+
+    match def {
+        AgentDef::Agent(spec) => ChatAgentInfo {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            team: false,
+            run_as: Some(match spec.run_as {
+                RunAs::Root => ChatAgentRunAs::Root,
+                RunAs::Subagent => ChatAgentRunAs::Subagent,
+                RunAs::Any => ChatAgentRunAs::Any,
+            }),
+            model: spec.model.clone(),
+            tools: spec.tools.clone(),
+            bash_read_only: spec.bash == BashAccess::ReadOnly,
+            max_turns: spec.max_turns,
+            structured_output: spec.output.is_some(),
+            members: Vec::new(),
+            path: spec.path.as_deref().map(|path| display_path(path, folder)),
+        },
+        AgentDef::Team(spec) => ChatAgentInfo {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            team: true,
+            run_as: None,
+            model: None,
+            tools: None,
+            bash_read_only: false,
+            max_turns: None,
+            structured_output: false,
+            members: spec
+                .members
+                .iter()
+                .map(|m| m.roster_name().to_owned())
+                .collect(),
+            path: spec.path.as_deref().map(|path| display_path(path, folder)),
+        },
+    }
+}
+
+pub(super) fn root_personas(
+    agents: &[axo::context::agents::AgentDef],
+    folder: &Path,
+) -> Vec<ChatAgentInfo> {
+    use axo::context::agents::{AgentDef, RunAs};
+
+    agents
+        .iter()
+        .filter(|def| {
+            matches!(
+                def,
+                AgentDef::Agent(spec) if matches!(spec.run_as, RunAs::Root | RunAs::Any)
+            )
+        })
+        .map(|def| agent_info(def, folder))
+        .collect()
+}
+
+pub(super) fn toolbox(session: &axo::Session, folder: &Path) -> ChatToolbox {
     use axo::context::modes::BashAccess;
 
     ChatToolbox {
@@ -1665,42 +1724,7 @@ pub(super) fn toolbox(session: &axo::Session, folder: &Path) -> ChatToolbox {
         agents: session
             .agents()
             .iter()
-            .map(|def| match def {
-                AgentDef::Agent(spec) => ChatAgentInfo {
-                    name: spec.name.clone(),
-                    description: spec.description.clone(),
-                    team: false,
-                    run_as: Some(match spec.run_as {
-                        RunAs::Root => ChatAgentRunAs::Root,
-                        RunAs::Subagent => ChatAgentRunAs::Subagent,
-                        RunAs::Any => ChatAgentRunAs::Any,
-                    }),
-                    model: spec.model.clone(),
-                    tools: spec.tools.clone(),
-                    bash_read_only: spec.bash == BashAccess::ReadOnly,
-                    max_turns: spec.max_turns,
-                    structured_output: spec.output.is_some(),
-                    members: Vec::new(),
-                    path: spec.path.as_deref().map(|path| display_path(path, folder)),
-                },
-                AgentDef::Team(spec) => ChatAgentInfo {
-                    name: spec.name.clone(),
-                    description: spec.description.clone(),
-                    team: true,
-                    run_as: None,
-                    model: None,
-                    tools: None,
-                    bash_read_only: false,
-                    max_turns: None,
-                    structured_output: false,
-                    members: spec
-                        .members
-                        .iter()
-                        .map(|m| m.roster_name().to_owned())
-                        .collect(),
-                    path: spec.path.as_deref().map(|path| display_path(path, folder)),
-                },
-            })
+            .map(|def| agent_info(def, folder))
             .collect(),
         modes: session
             .modes()

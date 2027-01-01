@@ -1789,6 +1789,10 @@ impl AxoService {
                 model: role_selector(settings, &registry, drivers, &models, name),
             })
             .collect();
+        let personas = convert::root_personas(&catalog.agents, folder);
+        let default_agent = self
+            .configured_default_agent(folder)?
+            .and_then(|name| Self::resolve_default_persona(name, &catalog.agents));
         Ok(ChatModelCatalog {
             keeps_service_tier: settings.service_tier.on_model_change
                 == axo::TierOnModelChange::Keep,
@@ -1810,6 +1814,8 @@ impl AxoService {
             ),
             models,
             roles,
+            personas,
+            default_agent,
         })
     }
 
@@ -1914,24 +1920,34 @@ impl AxoService {
 
     /// `axo.defaultAgent` when it names a root persona in this folder's catalog.
     fn default_persona(&self, engine: &Engine, folder: &Path) -> Result<Option<String>, ApiError> {
-        use axo::context::agents::AgentDef;
-
-        let Some(name) = config::host_setting(&self.dirs, folder, "defaultAgent")
-            .map_err(axo_error)?
-            .and_then(|value| value.as_str().map(str::to_owned))
-        else {
+        let Some(name) = self.configured_default_agent(folder)? else {
             return Ok(None);
         };
-        let catalog = bundled::catalog(&engine, folder, project_access(folder))?;
-        let persona = catalog.agents.iter().any(|def| {
+        let catalog = bundled::catalog(engine, folder, project_access(folder))?;
+        Ok(Self::resolve_default_persona(name, &catalog.agents))
+    }
+
+    fn configured_default_agent(&self, folder: &Path) -> Result<Option<String>, ApiError> {
+        Ok(config::host_setting(&self.dirs, folder, "defaultAgent")
+            .map_err(axo_error)?
+            .and_then(|value| value.as_str().map(str::to_owned)))
+    }
+
+    fn resolve_default_persona(
+        name: String,
+        agents: &[axo::context::agents::AgentDef],
+    ) -> Option<String> {
+        use axo::context::agents::AgentDef;
+
+        let persona = agents.iter().any(|def| {
             matches!(def, AgentDef::Agent(spec)
                 if spec.name == name && matches!(spec.run_as, axo::RunAs::Root | axo::RunAs::Any))
         });
         if persona {
-            Ok(Some(name))
+            Some(name)
         } else {
             tracing::warn!("defaultAgent {name:?} is not a root persona; using Default");
-            Ok(None)
+            None
         }
     }
 

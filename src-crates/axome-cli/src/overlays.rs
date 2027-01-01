@@ -1610,6 +1610,8 @@ mod model_picker_tests {
             default_thinking: ChatThinking::Medium,
             default_service_tier: ChatServiceTier::Standard,
             keeps_service_tier: false,
+            personas: vec![],
+            default_agent: None,
         };
         catalog
             .models

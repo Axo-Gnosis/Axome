@@ -45,7 +45,7 @@
       data-slot="window-dialog"
       aria-label={label}
       {...rest}
-      class="fixed inset-x-[4vw] inset-y-[4dvh] z-50 mx-auto flex max-w-7xl overflow-hidden rounded-xl border border-edge bg-ground shadow-popover outline-none"
+      class="fixed inset-x-[4vw] inset-y-[4dvh] z-50 mx-auto flex max-w-7xl overflow-hidden rounded-xl border border-edge bg-ground shadow-popover outline-none max-md:inset-0 max-md:max-w-none max-md:rounded-none max-md:border-0"
       {@attach registerPresence}
     >
       {#if children}{@render children()}{/if}

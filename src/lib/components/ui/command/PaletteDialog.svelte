@@ -41,7 +41,10 @@
     <DialogPrimitive.Content
       data-slot="palette-dialog"
       class={paletteSurfaceVariants({
-        class: ['fixed inset-x-3 top-[15vh] z-50 mx-auto max-h-[80dvh] max-w-3xl', className]
+        class: [
+          'fixed inset-x-3 top-[15vh] z-50 mx-auto max-h-[80dvh] max-w-3xl max-md:inset-x-2 max-md:top-2 max-md:max-h-[calc(100dvh-1rem)]',
+          className
+        ]
       })}
       aria-label={label}
       escapeKeydownBehavior={dismissible ? 'close' : 'ignore'}

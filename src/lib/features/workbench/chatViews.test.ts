@@ -29,6 +29,7 @@ const { flushWorkbench } = await import('./persistence')
 const {
   closeRightTab,
   closeRightTabs,
+  getEffectivePaneLayout,
   getPaneLayout,
   getRightTab,
   getRightTabs,
@@ -36,7 +37,10 @@ const {
   openDiffTab,
   openTextTab,
   restoreRightPanes,
-  setPaneLayout
+  revealChatPane,
+  setPaneLayout,
+  toggleChatExpanded,
+  toggleTabsExpanded
 } = await import('./rightPane.svelte')
 const { agentChatEntryKey } = await import('./model')
 const { chatsHomeLabel, initMachines } = await import('$lib/features/machines/state.svelte')
@@ -49,7 +53,9 @@ const catalog: ChatModelCatalog = {
   defaultModel: 'model',
   defaultThinking: 'off',
   defaultServiceTier: 'standard',
-  keepsServiceTier: false
+  keepsServiceTier: false,
+  personas: [],
+  defaultAgent: null
 }
 
 function workbench(t: TestContext) {
@@ -160,6 +166,20 @@ test('opening a project starts a draft, and hiding chat clears when tabs close o
   setPaneLayout('tabs', folderPath)
   await openChat({ folderPath, sessionId: 'stored' })
   assert.equal(getPaneLayout(folderPath), 'split')
+
+  // Toggle and reveal helpers follow effective desktop transitions.
+  toggleChatExpanded(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'chat')
+  toggleChatExpanded(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'split')
+  toggleTabsExpanded(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'tabs')
+  revealChatPane(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'split')
+  toggleTabsExpanded(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'tabs')
+  toggleTabsExpanded(folderPath)
+  assert.equal(getEffectivePaneLayout(folderPath), 'split')
 
   // Closing the last tab while tabs are expanded resets layout to chat, and empty panes stay in chat.
   setPaneLayout('tabs', folderPath)

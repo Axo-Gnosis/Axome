@@ -263,6 +263,8 @@ mod tests {
             default_thinking: ChatThinking::Low,
             default_service_tier: ChatServiceTier::Flex,
             keeps_service_tier: false,
+            personas: vec![],
+            default_agent: None,
         };
         let defaults = LaunchOptions::default();
         assert_eq!(

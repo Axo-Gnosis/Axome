@@ -39,6 +39,16 @@ function isLaunchRejected(error: unknown): boolean {
   )
 }
 
+/** Convert a single ASCII character (`@`–`_`, `a`–`z`) into its Ctrl control byte, or null if not modifiable. */
+export function applyCtrlModifier(data: string): string | null {
+  if (data.length !== 1) return null
+  const code = data.charCodeAt(0)
+  if ((code >= 64 && code <= 95) || (code >= 97 && code <= 122)) {
+    return String.fromCharCode(code & 0x1f)
+  }
+  return null
+}
+
 export class TerminalManager {
   private terminal: Terminal | null = null
   private fitAddon: FitAddon | null = null
@@ -72,6 +82,8 @@ export class TerminalManager {
   private readonly errorListeners = new Set<ErrorListener>()
   private reconnecting = false
   private readonly reconnectListeners = new Set<(reconnecting: boolean) => void>()
+  private ctrlArmed = false
+  private readonly ctrlListeners = new Set<(armed: boolean) => void>()
 
   // Startup can fail before a renderer exists; host bytes instead replay from the host.
   private pendingNotice: Uint8Array | null = null
@@ -192,6 +204,7 @@ export class TerminalManager {
     if (!this.mount) return
     const { container } = this.mount
     this.mount = null
+    this.setCtrlArmed(false)
     this.releaseStream()
     this.resizeObserver?.disconnect()
     this.resizeObserver = null
@@ -444,7 +457,22 @@ export class TerminalManager {
   }
 
   sendText(text: string): void {
+    this.setCtrlArmed(false)
     this.writeToPty(text)
+  }
+
+  setCtrlArmed(armed: boolean): void {
+    if (this.ctrlArmed === armed) return
+    this.ctrlArmed = armed
+    for (const listener of this.ctrlListeners) listener(armed)
+  }
+
+  registerCtrlListener(listener: (armed: boolean) => void): () => void {
+    this.ctrlListeners.add(listener)
+    listener(this.ctrlArmed)
+    return () => {
+      this.ctrlListeners.delete(listener)
+    }
   }
 
   private renderOutput(bytes: Uint8Array): void {
@@ -595,6 +623,14 @@ export class TerminalManager {
     })
 
     this.inputDisposable = this.terminal.onData((data) => {
+      if (this.ctrlArmed) {
+        const modified = applyCtrlModifier(data)
+        if (modified !== null) {
+          this.setCtrlArmed(false)
+          this.writeToPty(modified)
+          return
+        }
+      }
       this.writeToPty(data)
     })
   }

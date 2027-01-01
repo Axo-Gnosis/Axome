@@ -213,10 +213,10 @@
                   </Tooltip.Content>
                 </Tooltip.Root>
 
-                <span class="shrink-0 text-2xs text-subtle group-hover:hidden">
+                <span class="shrink-0 text-2xs text-subtle group-hover:hidden touch:hidden">
                   {timeAgo(stash.date)}
                 </span>
-                <div class="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                <div class="hidden shrink-0 items-center gap-0.5 group-hover:flex touch:flex">
                   <IconButton tooltip="Pop (apply + remove)" tooltipSide="left" onclick={() => handlePop(stash.index)}>
                     <Icon icon={PlayIcon} size={12} />
                   </IconButton>

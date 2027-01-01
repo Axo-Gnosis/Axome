@@ -6,14 +6,14 @@
   1/8 (`minimal`), 1/4 (`low`), 1/2 (`medium`), 3/4 (`high`) to a full ring
   (`xhigh`). `max` ignites the full ring with a warm core, a glowing halo and
   a gently rotating four-point star flare.
+
+  When `backing` is true (used as the Rolling Eclipse Dial thumb), an opaque
+  disc sits directly inside the `r=8` ring so the gauge rim itself is the thumb
+  with zero double border, and `fraction` / `dragging` drive continuous charging.
 -->
 
-<script lang="ts">
-  import { cn } from '$lib/utils/cn'
-
-  const CIRCUMFERENCE = 2 * Math.PI * 8
-
-  const FRACTIONS: Record<string, number> = {
+<script lang="ts" module>
+  export const EFFORT_FRACTIONS: Readonly<Record<string, number>> = {
     '': 0,
     off: 0,
     minimal: 1 / 8,
@@ -23,20 +23,42 @@
     xhigh: 1,
     max: 1
   }
+</script>
+
+<script lang="ts">
+  import { cn } from '$lib/utils/cn'
+
+  const CIRCUMFERENCE = 2 * Math.PI * 8
 
   let {
     level = '',
+    fraction: fractionOverride = null,
+    maxActive,
+    backing = false,
+    dragging = false,
     size = 16,
     class: className
   }: {
     level?: string
+    /** Continuous 0..1 fill while scrubbing the slider; null uses the discrete level. */
+    fraction?: number | null
+    /** Override max ignition state while scrubbing; defaults to `level === 'max'`. */
+    maxActive?: boolean
+    /** Render an opaque disc inside the r=8 ring so the glyph works as a borderless slider thumb. */
+    backing?: boolean
+    /** Disable arc/core transitions during active pointer dragging for 1:1 tracking. */
+    dragging?: boolean
     size?: number
     class?: string
   } = $props()
 
-  const fraction = $derived(FRACTIONS[level] ?? 0)
-  const isMax = $derived(level === 'max')
+  const fraction = $derived(
+    fractionOverride !== null ? Math.max(0, Math.min(1, fractionOverride)) : (EFFORT_FRACTIONS[level] ?? 0)
+  )
+  const isMax = $derived(maxActive !== undefined ? maxActive : level === 'max')
+  const isEmpty = $derived(fraction <= 0.02)
   const offset = $derived(CIRCUMFERENCE * (1 - fraction))
+  const coreRadius = $derived(isMax ? 3.5 : isEmpty ? 0 : 1.2 + fraction * 1.1)
 </script>
 
 <svg
@@ -54,10 +76,10 @@
   <circle
     cx="12"
     cy="12"
-    r="8"
+    r={backing ? 9.5 : 8}
     class={cn(
       'origin-center fill-warning/25 transition-[opacity,transform] duration-med ease-out-quart',
-      isMax ? 'scale-110 animate-pulse opacity-100' : 'scale-50 opacity-0'
+      isMax ? 'scale-110 animate-pulse opacity-100 motion-reduce:animate-none' : 'scale-50 opacity-0'
     )}
   />
 
@@ -66,7 +88,7 @@
     class={cn(
       'origin-center transition-[opacity,transform] duration-slow ease-out-expo',
       isMax
-        ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_14s_linear_infinite_reverse]'
+        ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_14s_linear_infinite_reverse] motion-reduce:*:animate-none'
         : 'scale-50 opacity-0'
     )}
   >
@@ -83,7 +105,9 @@
   <g
     class={cn(
       'origin-center transition-[opacity,transform] duration-slow ease-out-expo',
-      isMax ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_9s_linear_infinite]' : 'scale-50 opacity-0'
+      isMax
+        ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_9s_linear_infinite] motion-reduce:*:animate-none'
+        : 'scale-50 opacity-0'
     )}
   >
     <path
@@ -95,6 +119,16 @@
     />
   </g>
 
+  {#if backing}
+    <!-- Backing disc tucked directly inside the r=8 ring: zero double border -->
+    <circle
+      cx="12"
+      cy="12"
+      r="8"
+      class={cn('transition-colors duration-fast ease-out-quart', isMax ? 'fill-ground' : 'fill-raised')}
+    />
+  {/if}
+
   <!-- Dim base track -->
   <circle
     cx="12"
@@ -103,7 +137,11 @@
     stroke-width="2.25"
     class={cn(
       'transition-colors duration-fast ease-out-quart',
-      level === '' ? 'stroke-subtle/70 [stroke-dasharray:2_2.5]' : 'stroke-fg/30'
+      level === '' && fractionOverride === null
+        ? 'stroke-subtle/70 [stroke-dasharray:2_2.5]'
+        : isMax
+          ? 'stroke-warning/35'
+          : 'stroke-fg/30'
     )}
   />
 
@@ -117,8 +155,11 @@
     stroke-dasharray={CIRCUMFERENCE}
     stroke-dashoffset={offset}
     class={cn(
-      'origin-center -rotate-90 transition-[stroke-dashoffset,stroke,stroke-width,opacity] duration-med ease-out-expo',
-      fraction === 0 ? 'opacity-0' : 'opacity-100',
+      'origin-center -rotate-90',
+      dragging
+        ? 'transition-[stroke,stroke-width,opacity] duration-fast ease-out-quart'
+        : 'transition-[stroke-dashoffset,stroke,stroke-width,opacity] duration-med ease-out-expo',
+      isEmpty ? 'opacity-0' : 'opacity-100',
       isMax ? 'stroke-warning-bright' : 'stroke-accent'
     )}
   />
@@ -127,10 +168,11 @@
   <circle
     cx="12"
     cy="12"
-    r={isMax ? 3.5 : fraction >= 1 ? 2.2 : fraction > 0 ? 1.5 : 0}
+    r={coreRadius}
     class={cn(
-      'origin-center transition-all duration-med ease-out-expo',
-      fraction === 0 ? 'scale-0 opacity-0' : 'scale-100 opacity-100',
+      'origin-center',
+      dragging ? 'transition-[fill,opacity] duration-fast ease-out-quart' : 'transition-all duration-med ease-out-expo',
+      isEmpty ? 'scale-0 opacity-0' : 'scale-100 opacity-100',
       isMax ? 'fill-bright' : 'fill-accent'
     )}
   />

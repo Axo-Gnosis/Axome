@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatModel } from '$lib/types/backend'
-import { canonicalSelector, carriedTier, joinSelector, mergeModels, resolveSelector, splitSelector } from './selector'
+import {
+  canonicalSelector,
+  carriedTier,
+  joinSelector,
+  mergeModels,
+  nearestStopIndex,
+  resolveSelector,
+  splitSelector
+} from './selector'
 
 test('effort and tier suffix orders resolve alike and join canonically', () => {
   const parts = { model: 'gpt-x', effort: 'high', tier: 'fast' } as const
@@ -119,4 +127,13 @@ test('mergeModels keeps catalog rows and appends only driver-live ones', () => {
   }
   assert.equal(mergeModels(models, []), models)
   assert.deepEqual(mergeModels(models, [updated, added]), [model, colonModel, added])
+})
+
+test('nearestStopIndex finds exact stops and clamps unlisted efforts to the closest stop', () => {
+  const stops = ['off', 'low', 'medium', 'high'] as const
+  assert.equal(nearestStopIndex(stops, 'medium'), 2)
+  assert.equal(nearestStopIndex(stops, 'xhigh'), 3)
+  assert.equal(nearestStopIndex(stops, 'minimal'), 0)
+  assert.equal(nearestStopIndex([null, ...stops], null), 0)
+  assert.equal(nearestStopIndex(stops, null), 0)
 })

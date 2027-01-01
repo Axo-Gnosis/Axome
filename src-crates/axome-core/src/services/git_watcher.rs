@@ -76,18 +76,12 @@ impl GitWatcherService {
         };
         drop(failed);
 
-        let watch = match start_folder_watch(Arc::clone(&self.git), folder, Arc::clone(&events)) {
-            Ok(watch) => watch,
-            Err(error) => {
-                emit_change(
-                    &self.git,
-                    folder,
-                    &events,
-                    GitChangeScope::All,
-                    Some(error.clone()),
-                );
-                return Err(error);
-            }
+        // Startup failures are returned directly to the caller; do not emit a
+        // degraded GitChangedEvent here or listeners that rearm on degradation
+        // will spin in a tight retry loop. Non-repositories return Ok(None).
+        let Some(watch) = start_folder_watch(Arc::clone(&self.git), folder, Arc::clone(&events))?
+        else {
+            return Ok(());
         };
 
         let mut folders = self.folders.lock();
@@ -128,8 +122,10 @@ fn start_folder_watch(
     git: Arc<GitService>,
     folder: &Path,
     sink: EventSink<HostEvent>,
-) -> Result<FolderWatch, String> {
-    let (worktree_root, git_dir, common_dir) = resolve_git_layout(folder)?;
+) -> Result<Option<FolderWatch>, String> {
+    let Some((worktree_root, git_dir, common_dir)) = resolve_git_layout(folder)? else {
+        return Ok(None);
+    };
     let mut coverage = collect_worktree_coverage(&worktree_root)?;
     let (control, events) = mpsc::channel();
     let callback = control.clone();
@@ -188,11 +184,11 @@ fn start_folder_watch(
         })
         .map_err(|error| format!("Failed to start git watcher worker: {error}"))?;
 
-    Ok(FolderWatch {
+    Ok(Some(FolderWatch {
         control,
         worker: Some(worker),
         healthy,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,9 +387,10 @@ fn widest_scope(current: Option<GitChangeScope>, next: GitChangeScope) -> GitCha
     }
 }
 
-/// `(worktree_root, git_dir, common_dir)`; linked worktrees keep HEAD/index
-/// in the per-worktree git dir and refs plus packed-refs in the common dir.
-fn resolve_git_layout(folder: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+/// `(worktree_root, git_dir, common_dir)`, or `Ok(None)` when `folder` is not
+/// inside a Git work tree; linked worktrees keep HEAD/index in the per-worktree
+/// git dir and refs plus packed-refs in the common dir.
+fn resolve_git_layout(folder: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
     // Separate outputs preserve embedded newlines; Git's single trailing LF
     // is removed by the shared helper without trimming path whitespace.
     let resolve = |option| {
@@ -407,11 +404,21 @@ fn resolve_git_layout(folder: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Stri
         }
         Ok(path)
     };
-    Ok((
-        resolve("--show-toplevel")?,
+    let worktree_root = match resolve("--show-toplevel") {
+        Ok(path) => path,
+        Err(error)
+            if error.contains("not a git repository")
+                || error.contains("must be run in a work tree") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Some((
+        worktree_root,
         resolve("--git-dir")?,
         resolve("--git-common-dir")?,
-    ))
+    )))
 }
 
 /// Watched worktree directories plus the tracked-file list that produced
@@ -797,8 +804,9 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let sink: EventSink<HostEvent> =
             Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
-        let watch =
-            start_folder_watch(Arc::new(GitService::new()), repo, sink).expect("start watcher");
+        let watch = start_folder_watch(Arc::new(GitService::new()), repo, sink)
+            .expect("start watcher")
+            .expect("repository watch");
         (watch, receiver)
     }
 
@@ -880,8 +888,9 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink: EventSink<HostEvent> =
             Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
-        let watch =
-            start_folder_watch(Arc::new(GitService::new()), &repo, sink).expect("start watcher");
+        let watch = start_folder_watch(Arc::new(GitService::new()), &repo, sink)
+            .expect("start watcher")
+            .expect("repository watch");
 
         std::fs::rename(repo.join(".git"), repo.join(".git-old")).unwrap();
         let HostEvent::GitChanged(event) = receiver
@@ -934,6 +943,52 @@ mod tests {
         .unwrap();
         assert_ne!(coverage.tracked_hash, before);
         assert!(coverage.dirs.contains(&repo.join("later")));
+
+        std::fs::remove_dir_all(repo).ok();
+    }
+
+    #[test]
+    fn watch_is_silent_noop_on_non_repository() {
+        let plain = std::env::temp_dir().join(format!(
+            "axome-git-watcher-plain-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&plain).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let sink: EventSink<HostEvent> =
+            Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
+        let service = GitWatcherService::new(Arc::new(GitService::new()));
+
+        service
+            .watch(Arc::clone(&sink), &plain, || true)
+            .expect("watching a non-repository folder must succeed silently");
+        assert!(service.watched_folders().is_empty());
+        assert!(receiver.try_recv().is_err());
+
+        // Inside `.git` itself is not a work tree and must also be a silent no-op.
+        let repo = temp_repo("non-worktree-git-dir");
+        service
+            .watch(sink, &repo.join(".git"), || true)
+            .expect("watching a .git directory must succeed silently");
+        assert!(service.watched_folders().is_empty());
+        assert!(receiver.try_recv().is_err());
+
+        std::fs::remove_dir_all(repo).ok();
+        std::fs::remove_dir_all(plain).ok();
+    }
+
+    #[test]
+    fn watch_startup_failure_does_not_emit_degraded_event() {
+        let repo = temp_repo("watch-startup-error");
+        std::fs::write(repo.join(".git/index"), b"broken index").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let sink: EventSink<HostEvent> =
+            Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
+        let service = GitWatcherService::new(Arc::new(GitService::new()));
+
+        assert!(service.watch(sink, &repo, || true).is_err());
+        assert!(receiver.try_recv().is_err());
 
         std::fs::remove_dir_all(repo).ok();
     }
@@ -1014,8 +1069,9 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink: EventSink<HostEvent> =
             Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
-        let watch =
-            start_folder_watch(Arc::new(GitService::new()), &repo, sink).expect("start watcher");
+        let watch = start_folder_watch(Arc::new(GitService::new()), &repo, sink)
+            .expect("start watcher")
+            .expect("repository watch");
 
         std::fs::write(repo.join("nested/deep/file with space.txt"), "edited").unwrap();
         recv_summary(&receiver);
@@ -1059,7 +1115,8 @@ mod tests {
         let sink: EventSink<HostEvent> =
             Arc::new(move |event| sender.send(event).map_err(|error| error.to_string()));
         let watch = start_folder_watch(Arc::new(GitService::new()), &selected, sink)
-            .expect("start watcher from subdirectory");
+            .expect("start watcher from subdirectory")
+            .expect("repository watch");
 
         std::fs::write(sibling.join("outside-selected.txt"), "changed").unwrap();
         let HostEvent::GitChanged(event) = receiver
@@ -1087,11 +1144,11 @@ mod tests {
         let expected_common = std::fs::canonicalize(repo.join(".git")).unwrap();
         assert_eq!(
             resolve_git_layout(&selected).unwrap(),
-            (
+            Some((
                 expected_root,
                 expected_common.clone(),
                 expected_common.clone()
-            )
+            ))
         );
         let (primary_watch, primary_events) = watch_repo(&selected);
 
@@ -1109,7 +1166,7 @@ mod tests {
         assert_eq!(event.folder_path, selected.to_str().unwrap());
         let linked_selected = linked.join(" selected\twith\nspace ");
         std::fs::create_dir(&linked_selected).unwrap();
-        let (root, git_dir, common_dir) = resolve_git_layout(&linked_selected).unwrap();
+        let (root, git_dir, common_dir) = resolve_git_layout(&linked_selected).unwrap().unwrap();
         assert_eq!(root, std::fs::canonicalize(&linked).unwrap());
         assert_eq!(common_dir, expected_common);
         assert!(git_dir.starts_with(common_dir.join("worktrees")));
@@ -1238,9 +1295,9 @@ mod tests {
                 ],
             );
         }
-        let (_, primary_git, _) = resolve_git_layout(&repo).unwrap();
-        let (_, own_git, _) = resolve_git_layout(&linked).unwrap();
-        let (_, sibling_git, _) = resolve_git_layout(&sibling).unwrap();
+        let (_, primary_git, _) = resolve_git_layout(&repo).unwrap().unwrap();
+        let (_, own_git, _) = resolve_git_layout(&linked).unwrap().unwrap();
+        let (_, sibling_git, _) = resolve_git_layout(&sibling).unwrap().unwrap();
         let (primary_watch, primary_events) = watch_repo(&repo);
         let (linked_watch, linked_events) = watch_repo(&linked);
 

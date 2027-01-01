@@ -18,6 +18,7 @@
     side,
     align,
     customAnchor,
+    allowTouch = false,
     ...rest
   }: {
     class?: string
@@ -26,6 +27,7 @@
     side?: 'top' | 'right' | 'bottom' | 'left'
     align?: 'start' | 'center' | 'end'
     customAnchor?: string | HTMLElement | null
+    allowTouch?: boolean
   } = $props()
 </script>
 
@@ -36,6 +38,7 @@
     {align}
     {customAnchor}
     class={cn(
+      !allowTouch && 'touch:hidden',
       'z-50 max-w-80 rounded-lg border border-edge bg-raised px-3 py-2 text-sm leading-5 text-fg shadow-popover',
       className
     )}

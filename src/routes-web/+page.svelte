@@ -86,7 +86,7 @@
     <WorkbenchPage />
   </AppShell>
 {:else if phase === 'starting'}
-  <div role="status" class="flex h-screen items-center justify-center bg-ground text-base text-muted">
+  <div role="status" class="flex h-dvh items-center justify-center bg-ground text-base text-muted">
     Connecting to server…
   </div>
 {/if}

@@ -63,3 +63,7 @@ export function toggleRightPanel(next: RightPanelView): void {
 export function toggleRightPanelOpen(): void {
   open = !open
 }
+
+export function closeRightPanel(): void {
+  open = false
+}

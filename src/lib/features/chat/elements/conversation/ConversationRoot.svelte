@@ -771,7 +771,7 @@
     <div
       bind:this={viewport}
       class={cn(
-        'conversation-scroll-mask min-h-0 flex-1 scrollbar-none overflow-y-auto px-4 [overflow-anchor:none]',
+        'conversation-scroll-mask min-h-0 flex-1 scrollbar-none overflow-y-auto px-4 [overflow-anchor:none] max-md:px-2.5',
         showRail && viewportWidth < 1080 && 'pr-7'
       )}
       style:--conversation-fade-top={scrolled ? 0 : 1}
@@ -815,9 +815,9 @@
     {/if}
   </div>
 
-  <div bind:this={footerEl} class="shrink-0 px-4">
+  <div bind:this={footerEl} class="shrink-0 px-4 max-md:px-2.5 max-md:pb-[env(safe-area-inset-bottom)]">
     <!-- Isolate negative layers so the scroll control's shadow stays behind the composer, not the page. -->
-    <div class="relative isolate mx-auto w-full max-w-5xl pb-4">
+    <div class="relative isolate mx-auto w-full max-w-5xl pb-4 max-md:pb-2.5">
       {#if !atBottom}
         <IconButton
           size="md"

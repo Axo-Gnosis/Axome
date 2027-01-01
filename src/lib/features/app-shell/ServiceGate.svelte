@@ -115,7 +115,7 @@
         </Dialog.Root>
       {/if}
     {:else}
-      <main class="flex h-screen items-center justify-center bg-ground p-5 text-fg" inert={closing}>
+      <main class="flex h-dvh items-center justify-center bg-ground p-5 text-fg" inert={closing}>
         <div class="max-w-lg">{@render state()}</div>
       </main>
     {/if}

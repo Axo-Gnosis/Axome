@@ -3,6 +3,7 @@
   import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import { TreeIndentGuides, treeIndent } from '$lib/components/ui/tree-indent'
   import { flattenVisibleTree, type FileTreeNode, type FlatTreeRow } from '$lib/utils/fileTree'
+  import { isTouch } from '$lib/utils/viewport.svelte'
   import { tick, untrack, type Snippet } from 'svelte'
 
   type NodeAttachment = (element: HTMLElement) => void | (() => void)
@@ -65,6 +66,7 @@
   // tooltip trees per visible file every time we scroll or change project.
   let hovered = $state<string | null>(null)
   let focused = $state<string | null>(null)
+  const touch = $derived(isTouch())
 
   function actionEvents(path: string) {
     if (!rowActions) return
@@ -106,7 +108,7 @@
 
 {#snippet trailing(node: FileTreeNode<T>)}
   <div class="mr-2 ml-1 flex shrink-0 items-center justify-end">
-    {#if rowActions && (hovered === node.path || focused === node.path)}
+    {#if rowActions && (touch || hovered === node.path || focused === node.path)}
       <div class="flex items-center gap-0.5">
         {@render rowActions(node)}
       </div>

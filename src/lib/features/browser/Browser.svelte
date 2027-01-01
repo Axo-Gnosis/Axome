@@ -16,14 +16,17 @@
   import { Button, IconButton } from '$lib/components/ui/button'
   import { KeyHint } from '$lib/components/ui/kbd'
   import * as Popover from '$lib/components/ui/popover'
-  import { PaletteDialog, PaletteSearch, commandGroupHeadingVariants } from '$lib/components/ui/command'
   import {
-    PICKER_DIALOG_SIZE,
+    PaletteDialog,
+    PaletteSearch,
+    commandGroupHeadingVariants,
+    paletteSurfaceVariants
+  } from '$lib/components/ui/command'
+  import {
     PickerFooter,
     PickerOption,
     pageRows,
     pickerIntent,
-    pickerPopoverClass,
     stepIndex,
     type PickerStatus
   } from '$lib/components/ui/picker'
@@ -62,9 +65,18 @@
   import { hostOf, locationKey, parseWorkspaceLink, splitLocation } from '$lib/utils/location'
   import { basename, folderName, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
+  import { registerBackHandler } from '$lib/utils/backNavigation.svelte'
+  import { isMobile } from '$lib/utils/viewport.svelte'
   import BrowserPreview from './BrowserPreview.svelte'
   import PathBar from './PathBar.svelte'
   import { goToFolder } from './actions'
+
+  const browserPopoverClass = paletteSurfaceVariants({
+    class:
+      'h-[min(30rem,var(--bits-popover-content-available-height,30rem))] w-180 max-w-[calc(100vw-1.5rem)] p-0 max-md:h-[min(32rem,78dvh)] max-md:w-[calc(100vw-1rem)] max-md:max-w-[calc(100vw-1rem)]'
+  })
+  const BROWSER_DIALOG_SIZE =
+    'h-[min(30rem,80dvh)] w-180 max-w-[calc(100vw-1rem)] max-md:h-[min(34rem,calc(100dvh-1rem))]'
   import { entryRow, folderKey, machineKey, type Row } from './rows'
   import {
     closeBrowser,
@@ -231,8 +243,40 @@
     rows.find((row) => row.key === selectedKey && !row.disabled) ??
       (needsChoice ? null : (rows.find((row) => !row.disabled) ?? null))
   )
-  // What Enter acts on. A machine is gone into, never chosen.
-  let chosen = $derived(selected && selected.kind !== 'machine' ? selected : null)
+  const mobile = $derived(isMobile())
+
+  $effect(() =>
+    registerBackHandler({
+      priority: 'popover',
+      isActive: () => open && choosingFolder,
+      onBack: () => {}
+    })
+  )
+
+  $effect(() =>
+    registerBackHandler({
+      priority: 'subview',
+      isActive: () => open && mobile && path !== null && !choosingFolder,
+      onBack: goOut
+    })
+  )
+  // What Enter / primary footer button acts on. A machine is gone into, never chosen.
+  // On mobile inside a browsed directory (folder-picking mode), tapping a subfolder drills in
+  // while the footer commits the current directory itself.
+  let chosen = $derived.by<Exclude<Row, { kind: 'machine' }> | null>(() => {
+    if (mobile && path !== null && !pickingFiles) {
+      if (destination?.exclude === path) return null
+      return {
+        key: folderKey(path),
+        kind: 'folder',
+        label: folderName(path),
+        path,
+        detail: '',
+        section: 'Current'
+      }
+    }
+    return selected && selected.kind !== 'machine' ? selected : null
+  })
   let action = $derived.by(() => {
     if (destination) return destination.action
     if (pickingFiles) return chosen?.kind === 'file' ? 'Attach' : 'Attach Folder'
@@ -694,7 +738,7 @@
 {/snippet}
 
 {#snippet picker()}
-  <PaletteSearch>
+  <PaletteSearch onClose={mobile && !choosingFolder ? closeBrowser : undefined}>
     {#snippet children(inputClass)}
       <input
         bind:this={input}
@@ -745,7 +789,12 @@
     </IconButton>
   </div>
 
-  <div class="grid min-h-0 flex-1 grid-cols-[18.75rem_minmax(0,1fr)] grid-rows-[minmax(0,1fr)]">
+  <div
+    class={cn(
+      'grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)]',
+      mobile ? 'grid-cols-1' : 'grid-cols-[18.75rem_minmax(0,1fr)]'
+    )}
+  >
     <div
       bind:this={list}
       id={`${id}-rows`}
@@ -759,28 +808,46 @@
           {#if index > 0}<div class="-mx-1 my-1 h-px bg-edge"></div>{/if}
           <div class={commandGroupHeadingVariants()}>{row.section}</div>
         {/if}
-        <PickerOption
-          id={`${id}-row-${index}`}
-          selected={selected?.key === row.key}
-          disabled={row.disabled}
-          onselect={() => {
-            selectedKey = row.key
-            steering = true
-          }}
-          onact={() => act(row)}
-        >
-          {@render rowIcon(row)}
-          <span class="min-w-0 truncate">{row.label}</span>
-          {#if row.kind === 'machine' && row.host}
-            <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
+        {@const hasMobileDrill = mobile && path === null && row.kind === 'folder' && !row.disabled}
+        <div role="presentation" class={hasMobileDrill ? 'relative flex items-center' : 'contents'}>
+          <PickerOption
+            id={`${id}-row-${index}`}
+            selected={selected?.key === row.key}
+            disabled={row.disabled}
+            class={hasMobileDrill ? 'pr-9' : undefined}
+            onselect={() => {
+              selectedKey = row.key
+              steering = true
+              if (mobile && !row.disabled) {
+                if (row.kind === 'machine') goIn(row)
+                else if (path !== null && row.kind === 'folder') goIn(row)
+              }
+            }}
+            onact={() => act(row)}
+          >
+            {@render rowIcon(row)}
+            <span class="min-w-0 truncate">{row.label}</span>
+            {#if row.kind === 'machine' && row.host}
+              <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
+            {/if}
+            {#if row.detail}
+              <span class="ms-auto min-w-0 truncate text-xs text-subtle" title={row.detail}>{row.detail}</span>
+            {/if}
+            {#if (row.kind === 'folder' || row.kind === 'machine') && !row.disabled && !hasMobileDrill}
+              <Icon icon={ChevronRightIcon} class={cn('text-subtle', !row.detail && 'ms-auto')} />
+            {/if}
+          </PickerOption>
+          {#if hasMobileDrill}
+            <IconButton
+              size="md"
+              tooltip={`Browse inside ${row.label}`}
+              class="absolute right-1"
+              onclick={() => goIn(row)}
+            >
+              <Icon icon={ChevronRightIcon} size={14} />
+            </IconButton>
           {/if}
-          {#if row.detail}
-            <span class="ms-auto min-w-0 truncate text-xs text-subtle" title={row.detail}>{row.detail}</span>
-          {/if}
-          {#if (row.kind === 'folder' || row.kind === 'machine') && !row.disabled}
-            <Icon icon={ChevronRightIcon} class={cn('text-subtle', !row.detail && 'ms-auto')} />
-          {/if}
-        </PickerOption>
+        </div>
       {:else}
         <div class="px-2 py-6 text-center text-sm text-muted" role="status">
           {#if folderError}<span class="text-danger">{folderError}</span>
@@ -796,15 +863,17 @@
       {/if}
     </div>
 
-    <BrowserPreview
-      selected={open ? selected : null}
-      {showHidden}
-      {pickingFiles}
-      {action}
-      {workingDirectoryOf}
-      onselect={(folder, entry) => browse(folder, entryRow(entry).key)}
-      onact={(entry) => void complete(entry.path, entry.is_dir)}
-    />
+    {#if !mobile}
+      <BrowserPreview
+        selected={open ? selected : null}
+        {showHidden}
+        {pickingFiles}
+        {action}
+        {workingDirectoryOf}
+        onselect={(folder, entry) => browse(folder, entryRow(entry).key)}
+        onact={(entry) => void complete(entry.path, entry.is_dir)}
+      />
+    {/if}
   </div>
 
   <PickerFooter
@@ -850,7 +919,7 @@
         onclick={() => chosen && act(chosen)}
       >
         {choosingFolder ? 'Working…' : action}
-        <KeyHint keys="↵" class="text-on-accent/70" />
+        <KeyHint keys="↵" class="text-on-accent/70 max-md:hidden touch:hidden" />
       </Button>
     {/snippet}
   </PickerFooter>
@@ -865,7 +934,7 @@
       side="top"
       align="start"
       aria-label={label}
-      class={pickerPopoverClass}
+      class={browserPopoverClass}
       interactOutsideBehavior={dismissible ? 'close' : 'ignore'}
       escapeKeydownBehavior={dismissible ? 'close' : 'ignore'}
       onInteractOutside={(event) => {
@@ -884,7 +953,7 @@
     {onOpenChange}
     {label}
     {dismissible}
-    class={PICKER_DIALOG_SIZE}
+    class={BROWSER_DIALOG_SIZE}
     onkeydown={handleKey}
     {onOpenAutoFocus}
   >

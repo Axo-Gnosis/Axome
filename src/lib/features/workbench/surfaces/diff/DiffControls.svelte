@@ -19,17 +19,19 @@
 </script>
 
 <div class="flex shrink-0 items-center gap-1.5">
-  <Tabs.Root
-    value={sideBySide ? 'split' : 'unified'}
-    onValueChange={(v) => {
-      sideBySide = v === 'split'
-    }}
-  >
-    <Tabs.List>
-      <Tabs.Trigger value="unified">Unified</Tabs.Trigger>
-      <Tabs.Trigger value="split">Split</Tabs.Trigger>
-    </Tabs.List>
-  </Tabs.Root>
+  <div class="max-md:hidden">
+    <Tabs.Root
+      value={sideBySide ? 'split' : 'unified'}
+      onValueChange={(v) => {
+        sideBySide = v === 'split'
+      }}
+    >
+      <Tabs.List>
+        <Tabs.Trigger value="unified">Unified</Tabs.Trigger>
+        <Tabs.Trigger value="split">Split</Tabs.Trigger>
+      </Tabs.List>
+    </Tabs.Root>
+  </div>
 
   <!-- Expand / collapse every file's row body. -->
   {#if onToggleAll}

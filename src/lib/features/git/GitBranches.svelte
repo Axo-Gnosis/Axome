@@ -618,11 +618,11 @@
 
         <div class="relative h-full w-[68px] shrink-0">
           <span
-            class="absolute inset-y-0 right-0 flex max-w-full items-center justify-end truncate text-2xs text-subtle group-hover:hidden"
+            class="absolute inset-y-0 right-0 flex max-w-full items-center justify-end truncate text-2xs text-subtle group-hover:hidden touch:hidden"
           >
             {branchAge}
           </span>
-          <div class="absolute inset-y-0 right-0 hidden items-center gap-0.5 group-hover:flex">
+          <div class="absolute inset-y-0 right-0 hidden items-center gap-0.5 group-hover:flex touch:flex">
             {#if !branch.isCurrent}
               <IconButton
                 tooltip="Compare with HEAD"

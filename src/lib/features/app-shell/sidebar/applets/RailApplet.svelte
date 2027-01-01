@@ -197,7 +197,7 @@
     onCloseAutoFocus={(event) => event.preventDefault()}
     onpointerenter={handleContentEnter}
     onpointerleave={handlePointerLeave}
-    class={anchored ? 'overflow-hidden rounded-xl p-0' : 'w-72 overflow-hidden p-0'}
+    class={anchored ? 'overflow-hidden rounded-xl p-0' : 'w-72 max-w-[calc(100vw-3rem)] overflow-hidden p-0'}
   >
     <div class="flex items-center gap-2.5 border-b border-edge bg-surface/60 px-3 py-2.5">
       <div class="flex size-8 shrink-0 items-center justify-center rounded-lg border border-edge bg-ground text-fg">

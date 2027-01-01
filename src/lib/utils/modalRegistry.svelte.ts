@@ -72,3 +72,24 @@ export function isAnyModalOpen(): boolean {
   }
   return false
 }
+
+/** True when at least one open modal supplies a transient `close` hook. */
+export function hasDismissibleModal(): boolean {
+  for (const m of modals) {
+    if (m.close && m.isOpen()) return true
+  }
+  return false
+}
+
+/** Close the most recently registered open transient modal. Returns true if one closed. */
+export function closeTopTransientModal(): boolean {
+  const list = [...modals]
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]
+    if (m.close && m.isOpen()) {
+      m.close()
+      return true
+    }
+  }
+  return false
+}

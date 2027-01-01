@@ -49,7 +49,7 @@
     <span
       class={cn(
         'flex size-5 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-fg/10 hover:text-bright focus-visible:opacity-100 focus-visible:shadow-focus-ring focus-visible:outline-none',
-        active ? 'opacity-70 group-hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
+        active ? 'opacity-70 group-hover:opacity-100' : 'opacity-0 group-hover:opacity-100 touch:opacity-70'
       )}
       role="button"
       tabindex="0"

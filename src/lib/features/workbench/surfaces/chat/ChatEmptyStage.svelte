@@ -46,7 +46,6 @@
 
   let {
     folderPath,
-    ready,
     personas,
     selectedAgent,
     personaDisabled,
@@ -55,8 +54,6 @@
     catalogMessage
   }: {
     folderPath: string
-    /** The chat's agents are known, so the headline can be chosen for what the stage shows. */
-    ready: boolean
     personas: ChatAgentInfo[]
     selectedAgent: string | null
     personaDisabled: boolean
@@ -169,105 +166,103 @@
 
 <!-- Sits on the composer: bottom-left of the transcript column, as wide as the input below it. -->
 <div data-slot="chat-empty-stage" class="@container flex w-full flex-col gap-6 pb-3">
-  {#if ready}
-    <BlurFade delay={0.04} duration={0.5} offset={10}>
-      <header data-slot="chat-hero" class="flex min-w-0 flex-col gap-1">
-        <h1 class="text-4xl font-bold text-bright">{greeting.header}</h1>
-        <p class="text-base text-muted">{greeting.sub}</p>
-      </header>
+  <BlurFade delay={0.04} duration={0.5} offset={10}>
+    <header data-slot="chat-hero" class="flex min-w-0 flex-col gap-1">
+      <h1 class="text-4xl font-bold text-bright">{greeting.header}</h1>
+      <p class="text-base text-muted">{greeting.sub}</p>
+    </header>
+  </BlurFade>
+
+  {#if personas.length > 0}
+    <BlurFade delay={0.08} duration={0.4} offset={8}>
+      <section class="flex flex-col gap-2.5">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Who should work on this?</h2>
+          {#if personaCards.length > ROW}
+            <Button
+              variant="text"
+              size="xs"
+              class="gap-1 p-0"
+              aria-expanded={showAll}
+              onclick={() => (showAll = !showAll)}
+            >
+              {showAll ? 'Fewer agents' : 'All agents'}
+              <Icon icon={showAll ? ArrowUp01Icon : ArrowRight01Icon} size={12} />
+            </Button>
+          {/if}
+        </div>
+        <div role="radiogroup" aria-label="Persona" class="grid grid-cols-2 gap-2 @2xl:grid-cols-4">
+          {#each shownCards as card (card.label)}
+            {@const selected = card.name === selectedAgent}
+            <Button
+              variant="default"
+              role="radio"
+              aria-checked={selected}
+              disabled={personaDisabled}
+              class={radioCardClass(selected, 'whitespace-normal')}
+              onclick={() => !selected && onSelectPersona(card.name)}
+            >
+              <span class="relative flex min-w-0 items-center gap-1.5 text-sm font-semibold text-bright">
+                <Icon icon={UserIcon} size={14} class="shrink-0 text-muted" />
+                <span class="truncate">{card.label}</span>
+              </span>
+              {#if card.description}
+                <span class="relative line-clamp-2 text-xs text-muted">{card.description}</span>
+              {/if}
+            </Button>
+          {/each}
+        </div>
+      </section>
     </BlurFade>
+  {/if}
 
-    {#if personas.length > 0}
-      <BlurFade delay={0.08} duration={0.4} offset={8}>
-        <section class="flex flex-col gap-2.5">
-          <div class="flex items-center justify-between gap-3">
-            <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Who should work on this?</h2>
-            {#if personaCards.length > ROW}
-              <Button
-                variant="text"
-                size="xs"
-                class="gap-1 p-0"
-                aria-expanded={showAll}
-                onclick={() => (showAll = !showAll)}
-              >
-                {showAll ? 'Fewer agents' : 'All agents'}
-                <Icon icon={showAll ? ArrowUp01Icon : ArrowRight01Icon} size={12} />
-              </Button>
-            {/if}
-          </div>
-          <div role="radiogroup" aria-label="Persona" class="grid grid-cols-2 gap-2 @2xl:grid-cols-4">
-            {#each shownCards as card (card.label)}
-              {@const selected = card.name === selectedAgent}
-              <Button
-                variant="default"
-                role="radio"
-                aria-checked={selected}
-                disabled={personaDisabled}
-                class={radioCardClass(selected, 'whitespace-normal')}
-                onclick={() => !selected && onSelectPersona(card.name)}
-              >
-                <span class="relative flex min-w-0 items-center gap-1.5 text-sm font-semibold text-bright">
-                  <Icon icon={UserIcon} size={14} class="shrink-0 text-muted" />
-                  <span class="truncate">{card.label}</span>
-                </span>
-                {#if card.description}
-                  <span class="relative line-clamp-2 text-xs text-muted">{card.description}</span>
+  {#if machineOptions.length > 1}
+    <BlurFade delay={0.12} duration={0.4} offset={8}>
+      <section class="flex flex-col gap-2">
+        <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Which machine?</h2>
+        <div role="radiogroup" aria-label="Machine" class="grid grid-cols-2 gap-2 @xl:grid-cols-3">
+          {#each machineOptions as machine (machine.host ?? '')}
+            <Button
+              variant="default"
+              role="radio"
+              aria-checked={machine.selected}
+              disabled={machine.offline || !machine.folderPath}
+              class={radioCardClass(machine.selected, machine.offline ? 'opacity-50' : undefined)}
+              onclick={() => {
+                if (machine.folderPath && !machine.selected) onSelectMachine(machine.folderPath)
+              }}
+            >
+              <span class="relative flex min-w-0 items-center gap-1.5 text-sm font-semibold text-bright">
+                <Icon
+                  icon={machine.host === null ? ComputerIcon : ServerStack01Icon}
+                  size={14}
+                  class={cn('shrink-0', machine.selected ? 'text-accent' : 'text-muted')}
+                />
+                <span class="truncate">{machine.label}</span>
+              </span>
+              <span class="relative flex min-w-0 items-center gap-1 font-mono text-xs text-muted">
+                {#if machine.offline}
+                  <span class="text-subtle">Offline</span>
+                {:else if machine.branch}
+                  <Icon icon={GitBranchIcon} size={11} class="shrink-0 text-subtle" />
+                  <span class="truncate">{machine.branch}</span>
+                {:else}
+                  <span class="text-subtle">Ready</span>
                 {/if}
-              </Button>
-            {/each}
-          </div>
-        </section>
-      </BlurFade>
-    {/if}
+              </span>
+            </Button>
+          {/each}
+        </div>
+      </section>
+    </BlurFade>
+  {/if}
 
-    {#if machineOptions.length > 1}
-      <BlurFade delay={0.12} duration={0.4} offset={8}>
-        <section class="flex flex-col gap-2">
-          <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Which machine?</h2>
-          <div role="radiogroup" aria-label="Machine" class="grid grid-cols-2 gap-2 @xl:grid-cols-3">
-            {#each machineOptions as machine (machine.host ?? '')}
-              <Button
-                variant="default"
-                role="radio"
-                aria-checked={machine.selected}
-                disabled={machine.offline || !machine.folderPath}
-                class={radioCardClass(machine.selected, machine.offline ? 'opacity-50' : undefined)}
-                onclick={() => {
-                  if (machine.folderPath && !machine.selected) onSelectMachine(machine.folderPath)
-                }}
-              >
-                <span class="relative flex min-w-0 items-center gap-1.5 text-sm font-semibold text-bright">
-                  <Icon
-                    icon={machine.host === null ? ComputerIcon : ServerStack01Icon}
-                    size={14}
-                    class={cn('shrink-0', machine.selected ? 'text-accent' : 'text-muted')}
-                  />
-                  <span class="truncate">{machine.label}</span>
-                </span>
-                <span class="relative flex min-w-0 items-center gap-1 font-mono text-xs text-muted">
-                  {#if machine.offline}
-                    <span class="text-subtle">Offline</span>
-                  {:else if machine.branch}
-                    <Icon icon={GitBranchIcon} size={11} class="shrink-0 text-subtle" />
-                    <span class="truncate">{machine.branch}</span>
-                  {:else}
-                    <span class="text-subtle">Ready</span>
-                  {/if}
-                </span>
-              </Button>
-            {/each}
-          </div>
-        </section>
-      </BlurFade>
-    {/if}
-
-    {#if catalogMessage}
-      <BlurFade delay={0.16} duration={0.4} offset={8}>
-        <Alert.Root variant="danger" class="flex items-center justify-between gap-3">
-          <Alert.Description>{catalogMessage}</Alert.Description>
-          <Button size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
-        </Alert.Root>
-      </BlurFade>
-    {/if}
+  {#if catalogMessage}
+    <BlurFade delay={0.16} duration={0.4} offset={8}>
+      <Alert.Root variant="danger" class="flex items-center justify-between gap-3">
+        <Alert.Description>{catalogMessage}</Alert.Description>
+        <Button size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
+      </Alert.Root>
+    </BlurFade>
   {/if}
 </div>

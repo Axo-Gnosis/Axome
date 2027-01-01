@@ -301,7 +301,9 @@
             {label} ({count})
           </span>
           {#if count > 0}
-            <div class="ml-auto flex items-center gap-0.5 opacity-0 transition-all group-hover/hdr:opacity-100">
+            <div
+              class="ml-auto flex items-center gap-0.5 opacity-0 transition-all group-hover/hdr:opacity-100 touch:opacity-100"
+            >
               {#if isStaged}
                 <IconButton tooltip="Unstage all" onclick={() => unstageAllFolder(folderPath)}>
                   <Icon icon={CircleMinusIcon} size={13} />
@@ -392,7 +394,7 @@
           Merge Changes ({summary.conflicts.length})
         </span>
         <div
-          class="ml-auto flex items-center gap-0.5 opacity-0 group-hover/hdr:opacity-100 group-has-[:focus-visible]/hdr:opacity-100"
+          class="ml-auto flex items-center gap-0.5 opacity-0 group-hover/hdr:opacity-100 group-has-[:focus-visible]/hdr:opacity-100 touch:opacity-100"
         >
           <IconButton
             tooltip="Mark all as resolved"

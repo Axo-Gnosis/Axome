@@ -145,6 +145,10 @@ pub struct ChatModelCatalog {
     pub default_service_tier: ChatServiceTier,
     /// Switching models carries the service tier over instead of returning to standard.
     pub keeps_service_tier: bool,
+    /// Root personas available in this folder's catalog so the new-chat stage can render before attach.
+    pub personas: Vec<ChatAgentInfo>,
+    /// Resolved `axo.defaultAgent` when it names a root persona in `personas`.
+    pub default_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

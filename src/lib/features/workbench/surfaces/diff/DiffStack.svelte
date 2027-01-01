@@ -28,6 +28,7 @@
   import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
   import { CODE_LINE_HEIGHT, getCodeFontFamily, getCodeFontSize } from '$lib/features/settings/state/typography.svelte'
   import { getActivePolarity } from '$lib/features/theme/state.svelte'
+  import { isMobile } from '$lib/utils/viewport.svelte'
   import DiffControls from '$lib/features/workbench/surfaces/diff/DiffControls.svelte'
   import DiffGutterActions from '$lib/features/workbench/surfaces/diff/DiffGutterActions.svelte'
   import DiffStackHeader, {
@@ -471,7 +472,7 @@
 
   $effect(() => {
     const themeType = getActivePolarity()
-    const diffStyle = sideBySide ? 'split' : 'unified'
+    const diffStyle = !isMobile() && sideBySide ? 'split' : 'unified'
     const overflow = wrap ? 'wrap' : 'scroll'
     const itemMetrics = metrics()
     const current = viewer
@@ -490,14 +491,14 @@
   <PanelHeader class="text-sm">
     {#snippet left()}
       {#if label}
-        <span class="font-semibold text-fg">{label}</span>
+        <span class="min-w-0 truncate font-semibold text-fg">{label}</span>
       {/if}
-      <span class="text-muted">{files.length} file{files.length !== 1 ? 's' : ''}</span>
+      <span class="shrink-0 text-muted">{files.length} file{files.length !== 1 ? 's' : ''}</span>
       {#if totalAdditions > 0}
-        <span class="font-mono text-success">+{totalAdditions}</span>
+        <span class="shrink-0 font-mono text-success">+{totalAdditions}</span>
       {/if}
       {#if totalDeletions > 0}
-        <span class="font-mono text-danger">-{totalDeletions}</span>
+        <span class="shrink-0 font-mono text-danger">-{totalDeletions}</span>
       {/if}
     {/snippet}
     {#snippet right()}

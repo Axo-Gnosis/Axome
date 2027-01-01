@@ -7,11 +7,14 @@
     class: className,
     value = $bindable(''),
     ref = $bindable(null),
+    onClose,
     ...rest
-  }: Omit<Command.InputProps, 'child' | 'children'> = $props()
+  }: Omit<Command.InputProps, 'child' | 'children'> & {
+    onClose?: () => void
+  } = $props()
 </script>
 
-<PaletteSearch>
+<PaletteSearch {onClose}>
   {#snippet children(inputClass)}
     <Command.Input class={cn(inputClass, className)} bind:value bind:ref {...rest} />
   {/snippet}

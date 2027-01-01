@@ -81,7 +81,7 @@
 
 <div
   data-slot="unified-right-rail"
-  class="flex {RAIL_WIDTH_CLASS} shrink-0 flex-col items-center gap-0.5 border-l border-edge bg-surface py-2"
+  class="flex {RAIL_WIDTH_CLASS} shrink-0 flex-col items-center gap-0.5 border-l border-edge bg-surface py-2 max-md:relative max-md:z-40 max-md:pb-[calc(0.5rem+env(safe-area-inset-bottom))]"
 >
   {#if folderPath}
     {#each projectViews as view (view.id)}
